@@ -48,6 +48,20 @@ on every push that touches the crates (`.github/workflows/android.yml`) and
 uploads `AsCode-debug-apk`; the artifact contains `lib/arm64-v8a` and
 `lib/x86_64` builds of the workbench and a 1 KB stub dex with no app code.
 
+## The workbench chrome
+
+The window is rebuilt from VS Code's own layout rather than approximated:
+title bar with the nine menus, the centred command/search box and the window
+controls; activity bar with Explorer, Search, Source control, Run, Extensions,
+Account and Settings; resizable explorer with `OPEN EDITORS` and the file tree;
+editor tabs with the blue active indicator and close buttons; breadcrumbs;
+the editor itself with gutter, current-line highlight, selection and multi-cursor
+carets; a VS Code status bar (remote, branch, problems, cursor position, indent,
+encoding, EOL, language, feedback); and the welcome page with Start, Recent,
+Recommended and Walkthroughs. Dark and light themes follow the VS Code palettes,
+and the launcher icon is generated from the same mark by
+`android/tools/make_icon.py` (legacy densities plus an adaptive icon).
+
 ## The 96.2% rule
 
 `cargo xtask loc` counts first-party source lines and fails when the Rust share
@@ -68,8 +82,12 @@ palette filters, workspace search returns live hits, and the terminal panel runs
 
 Two Android details the workbench handles itself, because winit reports neither:
 
-* **System bars.** The activity hides the taskbar and navigation bar through
-  `WindowInsetsController`, so the status bar is not covered.
+* **System bars.** Hiding them through `WindowInsetsController` needs the Java
+  main thread, while the event loop runs on the native glue thread, so any
+  window mutation from the app throws `CalledFromWrongThreadException` (and the
+  APK has no dex to post a `Runnable`). Fullscreen comes from the window theme
+  instead, and the floating tablet taskbar is measured with
+  `WindowInsets.getInsets(systemBars())` and reserved under the status bar.
 * **Soft keyboard.** The window uses `adjustNothing`, so it never resizes under
   the IME (which would squash the layout). The IME inset is read with JNI and
   reserved as a bottom panel, keeping the status bar and editor above the

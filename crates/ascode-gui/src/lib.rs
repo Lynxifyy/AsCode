@@ -3,6 +3,9 @@
 //! crates (`ascode-text`, `ascode-syntax`, `ascode-workspace`, ...), which is
 //! what keeps both targets at feature parity.
 
+mod chrome;
+mod icons;
+
 use std::path::{Path, PathBuf};
 
 use ascode_commands::{default_commands, Command, Registry};
@@ -21,7 +24,6 @@ use egui::{Color32, FontId, TextFormat};
 enum PanelTab {
     Problems,
     Output,
-    Search,
     Terminal,
 }
 
@@ -300,7 +302,8 @@ pub mod android_ime {
         let Ok(mut env) = vm.attach_current_thread_permanently() else {
             return 0;
         };
-        let activity = unsafe { jni::objects::JObject::from_raw(activity.cast()) };
+        let activity =
+            unsafe { jni::objects::JObject::from_raw(activity.cast() as jni::sys::jobject) };
         let result = (|| -> jni::errors::Result<i32> {
             let window = env
                 .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
@@ -371,106 +374,81 @@ pub mod android_ime {
         result.unwrap_or(0).max(0) as u32
     }
 
-    static IMMERSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    /// Hide the taskbar and navigation bar so they stop covering the status
-    /// bar. Runs once, from the first frame, when the window is attached.
-    pub fn ensure_immersive() {
-        if IMMERSIVE.swap(true, Ordering::Relaxed) {
-            return;
+    /// Height of the system bars below the window, in pixels.
+    ///
+    /// The tablet taskbar floats over a fullscreen window, so the workbench has
+    /// to leave that strip free or the status bar ends up underneath it. Read
+    /// once: the value cannot change without a configuration change.
+    pub fn system_bar_bottom() -> u32 {
+        static BOTTOM: AtomicU32 = AtomicU32::new(u32::MAX);
+        let cached = BOTTOM.load(Ordering::Relaxed);
+        if cached != u32::MAX {
+            return cached;
         }
         let activity = ACTIVITY.load(Ordering::Relaxed);
         if activity.is_null() {
-            IMMERSIVE.store(false, Ordering::Relaxed);
-            return;
+            return 0;
         }
         let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) })
         else {
-            return;
+            return 0;
         };
         let Ok(mut env) = vm.attach_current_thread_permanently() else {
-            return;
+            return 0;
         };
-        let activity = unsafe { jni::objects::JObject::from_raw(activity.cast()) };
-        let modern = (|| -> jni::errors::Result<()> {
+        let activity =
+            unsafe { jni::objects::JObject::from_raw(activity.cast() as jni::sys::jobject) };
+        let result = (|| -> jni::errors::Result<i32> {
             let window = env
                 .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
                 .l()?;
             let decor = env
                 .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
                 .l()?;
-            let controller = env
+            let insets = env
                 .call_method(
                     &decor,
-                    "getWindowInsetsController",
-                    "()Landroid/view/WindowInsetsController;",
+                    "getRootWindowInsets",
+                    "()Landroid/view/WindowInsets;",
                     &[],
                 )?
                 .l()?;
+            if insets.is_null() {
+                return Ok(0);
+            }
             let bars = env
                 .call_static_method("android/view/WindowInsets$Type", "systemBars", "()I", &[])?
                 .i()?;
-            env.call_method(
-                &controller,
-                "hide",
-                "(I)V",
-                &[jni::objects::JValue::Int(bars)],
-            )?;
-            let swipe = env
-                .get_static_field(
-                    "android/view/WindowInsetsController",
-                    "BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE",
-                    "I",
+            let system = env
+                .call_method(
+                    &insets,
+                    "getInsets",
+                    "(I)Landroid/graphics/Insets;",
+                    &[jni::objects::JValue::Int(bars)],
                 )?
-                .i()?;
-            env.call_method(
-                &controller,
-                "setSystemBarsBehavior",
-                "(I)V",
-                &[jni::objects::JValue::Int(swipe)],
-            )?;
-            Ok(())
+                .l()?;
+            env.get_field(&system, "bottom", "I")?.i()
         })();
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
+            return 0;
         }
-        if modern.is_ok() {
-            log::info!("system bars hidden");
-            return;
-        }
-        // Android 10 and older only have the systemUiVisibility flags.
-        let legacy = (|| -> jni::errors::Result<()> {
-            let window = env
-                .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
-                .l()?;
-            let decor = env
-                .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
-                .l()?;
-            const FLAG_FULLSCREEN: i32 = 1024;
-            env.call_method(
-                &window,
-                "setFlags",
-                "(II)V",
-                &[
-                    jni::objects::JValue::Int(FLAG_FULLSCREEN),
-                    jni::objects::JValue::Int(FLAG_FULLSCREEN),
-                ],
-            )?;
-            let flags = 0x2 | 0x4 | 0x100 | 0x200 | 0x400 | 0x1000;
-            env.call_method(
-                &decor,
-                "setSystemUiVisibility",
-                "(I)V",
-                &[jni::objects::JValue::Int(flags)],
-            )?;
-            Ok(())
-        })();
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
-        match legacy {
-            Ok(()) => log::info!("system bars hidden with the legacy flags"),
-            Err(error) => log::warn!("immersive mode unavailable: {error}"),
+        let bottom = result.unwrap_or(0).max(0) as u32;
+        BOTTOM.store(bottom, Ordering::Relaxed);
+        log::info!("system bar bottom inset: {bottom}px");
+        bottom
+    }
+
+    /// Fullscreen comes from the window theme, not from `setSystemUiVisibility`.
+    ///
+    /// The view hierarchy belongs to the Java main thread while the event loop
+    /// runs on the native glue thread, so every window mutation from here dies
+    /// with `CalledFromWrongThreadException`. The APK has no dex either, so
+    /// there is no `Runnable` to post. `styles.xml` does the work instead.
+    pub fn ensure_immersive() {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            log::info!("fullscreen is provided by the window theme");
         }
     }
 
@@ -527,6 +505,70 @@ pub struct EditorApp {
     needs_job: bool,
     focus_search: bool,
     last_rect: egui::Rect,
+    colors: chrome::Colors,
+    activity: Activity,
+    welcome_tab: bool,
+    show_welcome: bool,
+    welcome_on_startup: bool,
+}
+
+const TITLE_HEIGHT: f32 = 35.0;
+const TAB_HEIGHT: f32 = 35.0;
+const STATUS_HEIGHT: f32 = 22.0;
+const ACTIVITY_WIDTH: f32 = 48.0;
+const BREADCRUMB_HEIGHT: f32 = 22.0;
+const VERSION: &str = "0.1.0";
+
+/// Which view the side bar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Explorer,
+    Search,
+    SourceControl,
+    Run,
+    Extensions,
+}
+
+impl Activity {
+    fn title(self) -> &'static str {
+        match self {
+            Activity::Explorer => "EXPLORER",
+            Activity::Search => "SEARCH",
+            Activity::SourceControl => "SOURCE CONTROL",
+            Activity::Run => "RUN AND DEBUG",
+            Activity::Extensions => "EXTENSIONS",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Activity::Explorer => "Explorer",
+            Activity::Search => "Search",
+            Activity::SourceControl => "Source Control",
+            Activity::Run => "Run and Debug",
+            Activity::Extensions => "Extensions",
+        }
+    }
+
+    fn icon(self) -> icons::Icon {
+        match self {
+            Activity::Explorer => icons::Icon::Files,
+            Activity::Search => icons::Icon::Search,
+            Activity::SourceControl => icons::Icon::SourceControl,
+            Activity::Run => icons::Icon::Debug,
+            Activity::Extensions => icons::Icon::Extensions,
+        }
+    }
+}
+
+/// The title bar buttons that are not commands.
+#[derive(Debug, Clone, Copy)]
+enum WindowAction {
+    Minimize,
+    Maximize,
+    Close,
+    Split,
+    Layout,
 }
 
 impl EditorApp {
@@ -542,12 +584,29 @@ impl EditorApp {
     pub fn new_with_root(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let settings = load_settings();
         let theme = Theme::by_name(&settings.theme_name());
+        let theme_kind = theme.kind;
         let mut style = (*cc.egui_ctx.style()).clone();
         style.visuals.dark_mode = theme.kind == ascode_syntax::ThemeKind::Dark;
         style.visuals.panel_fill =
             parse_color(&theme.background).unwrap_or(Color32::from_rgb(30, 30, 30));
         style.visuals.window_fill = style.visuals.panel_fill;
         style.visuals.override_text_color = parse_color(&theme.foreground);
+        // VS Code's UI font is 13px and its controls are tight; egui's default
+        // spacing looks like a different product.
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        style.spacing.menu_margin = egui::Margin::symmetric(2, 4);
+        style.visuals.hyperlink_color =
+            chrome::Colors::for_dark(theme_kind == ascode_syntax::ThemeKind::Dark).link;
         cc.egui_ctx.set_style(style);
 
         let mut commands = default_commands();
@@ -590,6 +649,11 @@ impl EditorApp {
             needs_job: true,
             focus_search: false,
             last_rect: egui::Rect::NOTHING,
+            colors: chrome::Colors::for_dark(theme_kind == ascode_syntax::ThemeKind::Dark),
+            activity: Activity::Explorer,
+            welcome_tab: false,
+            show_welcome: false,
+            welcome_on_startup: true,
         };
         app.refresh_tree();
         app.open_welcome();
@@ -597,11 +661,18 @@ impl EditorApp {
     }
 
     fn open_welcome(&mut self) {
-        let readme = self.root.join("README.md");
-        if readme.is_file() {
-            self.open_path(&readme);
+        self.welcome_on_startup = self
+            .settings
+            .get_bool("workbench.startupEditor")
+            .unwrap_or(true);
+        if self.welcome_on_startup {
+            self.welcome_tab = true;
+            self.show_welcome = true;
         } else {
-            self.status = "Tap Open or New in the toolbar to start".into();
+            let readme = self.root.join("README.md");
+            if readme.is_file() {
+                self.open_path(&readme);
+            }
         }
     }
 
@@ -614,6 +685,7 @@ impl EditorApp {
     }
 
     fn open_path(&mut self, path: &Path) {
+        self.show_welcome = false;
         if let Some(index) = self.open.iter().position(|d| d.path == path) {
             self.active = index;
             self.tabs.set_active(index);
@@ -672,9 +744,7 @@ impl EditorApp {
     }
 
     fn run_command(&mut self, id: &str) {
-        let Some(doc_index) = self.open.get(self.active).map(|_| self.active) else {
-            return;
-        };
+        let doc_index = self.active;
         let font_size = self.settings.get_i64("editor.fontSize").unwrap_or(14) as f32;
         match id {
             "workbench.action.files.save" => self.save(false),
@@ -744,6 +814,8 @@ impl EditorApp {
                 } else {
                     Theme::dark()
                 };
+                self.colors =
+                    chrome::Colors::for_dark(self.theme.kind == ascode_syntax::ThemeKind::Dark);
                 self.needs_job = true;
             }
             "ascode.action.openFolder" => {
@@ -751,8 +823,8 @@ impl EditorApp {
                 self.refresh_tree();
             }
             "workbench.action.findInFiles" => {
-                self.panel = true;
-                self.panel_tab = PanelTab::Search;
+                self.show_activity(Activity::Search);
+                self.focus_search = true;
             }
             "editor.action.formatDocument" => {
                 self.status = "No formatter configured for this document".into()
@@ -939,166 +1011,1190 @@ impl EditorApp {
         let _ = modifiers;
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for index in 0..self.open.len() {
-                    let doc = &self.open[index];
-                    let label = if doc.dirty {
-                        format!("● {}", doc.title())
-                    } else {
-                        doc.title()
-                    };
-                    let selected = index == self.active;
-                    if ui.selectable_label(selected, label).clicked() {
-                        self.active = index;
-                        self.tabs.set_active(index);
-                        self.needs_job = true;
+    // ---------------------------------------------------------------- chrome
+
+    /// VS Code's title bar: menus on the left, the search box in the middle,
+    /// layout buttons and window controls on the right.
+    fn title_bar(&mut self, ctx: &egui::Context) {
+        let colors = self.colors;
+        egui::TopBottomPanel::top("title-bar")
+            .exact_height(TITLE_HEIGHT)
+            .frame(egui::Frame::NONE.fill(colors.title_bar))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0_f32, colors.border),
+                );
+                let menus = ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(8.0);
+                    let (mark_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                    icons::mark(ui.painter(), mark_rect);
+                    ui.add_space(6.0);
+                    self.menu_bar(ui);
+                });
+                let menus_right = menus.response.rect.right();
+
+                // The search box lives in whatever space the menus leave free,
+                // so a narrow window never overlaps them.
+                let buttons_left = rect.right() - 2.0 - (46.0 * 3.0 + 34.0 * 2.0);
+                let span = (buttons_left - 8.0) - (menus_right + 8.0);
+                if span < 140.0 {
+                    return;
+                }
+                let width = (rect.width() * 0.34).clamp(140.0, 640.0).min(span);
+                let search = egui::Rect::from_center_size(
+                    egui::Pos2::new(
+                        (menus_right + 8.0 + buttons_left - 8.0) / 2.0,
+                        rect.center().y,
+                    ),
+                    egui::Vec2::new(width, 24.0),
+                );
+                let response = ui.interact(
+                    search,
+                    egui::Id::new("title-bar-search"),
+                    egui::Sense::click(),
+                );
+                ui.painter().rect_filled(search, 5.0, colors.active);
+                ui.painter().rect_stroke(
+                    search,
+                    5.0,
+                    egui::Stroke::new(1.0_f32, colors.border),
+                    egui::StrokeKind::Inside,
+                );
+                icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        egui::Pos2::new(search.left() + 14.0, search.center().y),
+                        egui::Vec2::splat(13.0),
+                    ),
+                    icons::Icon::Search,
+                    colors.muted,
+                    1.0,
+                );
+                ui.painter().text(
+                    egui::Pos2::new(search.left() + 26.0, search.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Search",
+                    egui::FontId::proportional(12.5),
+                    colors.muted,
+                );
+                if response.clicked() {
+                    self.open_palette(PaletteMode::Files);
+                }
+                if response.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                // Window controls and layout toggles, laid out from the right.
+                let mut x = rect.right() - 2.0;
+                for (index, (width, icon, action)) in [
+                    (46.0, icons::Icon::Close, WindowAction::Close),
+                    (46.0, icons::Icon::Maximize, WindowAction::Maximize),
+                    (46.0, icons::Icon::Minimize, WindowAction::Minimize),
+                    (34.0, icons::Icon::SplitEditor, WindowAction::Split),
+                    (34.0, icons::Icon::Layout, WindowAction::Layout),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let area = egui::Rect::from_min_size(
+                        egui::Pos2::new(x - width, rect.top()),
+                        egui::Vec2::new(width, TITLE_HEIGHT),
+                    );
+                    x -= width;
+                    let response = ui.interact(
+                        area,
+                        egui::Id::new(("title-bar-button", index)),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        let fill = if index < 3 {
+                            egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
+                        } else {
+                            colors.hover
+                        };
+                        ui.painter().rect_filled(area, 0.0, fill);
+                    }
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(area.center(), egui::Vec2::splat(16.0)),
+                        icon,
+                        colors.text,
+                        1.0,
+                    );
+                    if response.clicked() {
+                        match action {
+                            WindowAction::Close => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+                            }
+                            WindowAction::Maximize => {
+                                let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                            }
+                            WindowAction::Minimize => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true))
+                            }
+                            WindowAction::Split => {
+                                self.status = "Split editor is not implemented yet".into()
+                            }
+                            WindowAction::Layout => self.sidebar = !self.sidebar,
+                        }
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⌘").clicked() {
-                        self.open_palette(PaletteMode::Commands);
-                    }
-                });
             });
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let colors = self.colors;
+        {
+            let style = ui.style_mut();
+            style.spacing.button_padding = egui::Vec2::new(7.0, 3.0);
+            style.spacing.menu_width = 268.0;
+            style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+            style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            style.visuals.widgets.hovered.weak_bg_fill = colors.hover;
+            style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+            style.visuals.widgets.active.weak_bg_fill = colors.hover;
+            style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+        }
+        ui.menu_button("File", |ui| {
+            if menu_item(ui, "New Text File", "Ctrl+N") {
+                self.new_file();
+                ui.close();
+            }
+            if menu_item(ui, "Open File...", "Ctrl+O") {
+                self.open_palette(PaletteMode::Files);
+                ui.close();
+            }
+            if menu_item(ui, "Open Folder...", "") {
+                self.browser = Some(Browser::open(self.root.clone()));
+                ui.close();
+            }
+            ui.separator();
+            if menu_item(ui, "Save", "Ctrl+S") {
+                self.menu_action("workbench.action.files.save");
+                ui.close();
+            }
+            if menu_item(ui, "Save As...", "Ctrl+Shift+S") {
+                self.menu_action("workbench.action.files.saveAs");
+                ui.close();
+            }
+            ui.separator();
+            if menu_item(ui, "Close Editor", "Ctrl+W") {
+                self.close_tab(if self.show_welcome {
+                    0
+                } else {
+                    self.active + 1
+                });
+                ui.close();
+            }
+            if menu_item(ui, "Exit", "") {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ui.menu_button("Edit", |ui| {
+            for (label, shortcut, id) in [
+                ("Undo", "Ctrl+Z", "undo"),
+                ("Redo", "Ctrl+Y", "redo"),
+                ("Find", "Ctrl+F", "view.search"),
+                (
+                    "Find in Files",
+                    "Ctrl+Shift+F",
+                    "workbench.action.findInFiles",
+                ),
+                ("Replace", "Ctrl+H", "view.search"),
+            ] {
+                if menu_item(ui, label, shortcut) {
+                    self.menu_action(id);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Selection", |ui| {
+            for (label, shortcut, id) in [
+                ("Select All", "Ctrl+A", "selection.all"),
+                ("Add Cursor Above", "Ctrl+Alt+Up", "selection.cursorUp"),
+                ("Add Cursor Below", "Ctrl+Alt+Down", "selection.cursorDown"),
+                (
+                    "Select Next Occurrence",
+                    "Ctrl+D",
+                    "editor.action.addSelectionToNextFindMatch",
+                ),
+            ] {
+                if menu_item(ui, label, shortcut) {
+                    self.menu_action(id);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("View", |ui| {
+            if menu_item(ui, "Command Palette...", "Ctrl+Shift+P") {
+                self.menu_action("workbench.action.showCommands");
+                ui.close();
+            }
+            ui.separator();
+            for (label, id) in [
+                ("Explorer", "view.explorer"),
+                ("Search", "view.search"),
+                ("Source Control", "view.sourceControl"),
+                ("Run", "view.run"),
+                ("Extensions", "view.extensions"),
+            ] {
+                if menu_item(ui, label, "") {
+                    self.menu_action(id);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            for (label, shortcut, id) in [
+                ("Problems", "", "view.problems"),
+                ("Output", "", "view.output"),
+                (
+                    "Terminal",
+                    "Ctrl+`",
+                    "workbench.action.terminal.toggleTerminal",
+                ),
+            ] {
+                if menu_item(ui, label, shortcut) {
+                    self.menu_action(id);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if menu_item(ui, "Appearance: Toggle Theme", "") {
+                self.menu_action("ascode.action.toggleTheme");
+                ui.close();
+            }
+            if menu_item(ui, "Toggle Sidebar", "Ctrl+B") {
+                self.menu_action("workbench.action.toggleSidebarVisibility");
+                ui.close();
+            }
+        });
+        ui.menu_button("Go", |ui| {
+            for (label, shortcut, id) in [
+                ("Go to File...", "Ctrl+P", "workbench.action.quickOpen"),
+                (
+                    "Go to Line/Column...",
+                    "Ctrl+G",
+                    "workbench.action.gotoLine",
+                ),
+                ("Next Editor", "Ctrl+Tab", "workbench.action.nextEditor"),
+                (
+                    "Previous Editor",
+                    "Ctrl+Shift+Tab",
+                    "workbench.action.previousEditor",
+                ),
+            ] {
+                if menu_item(ui, label, shortcut) {
+                    self.menu_action(id);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Run", |ui| {
+            for (label, shortcut) in [
+                ("Start Debugging", "F5"),
+                ("Run Without Debugging", "Ctrl+F5"),
+            ] {
+                if menu_item(ui, label, shortcut) {
+                    self.status = "No debug adapter is configured for this workspace".into();
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Terminal", |ui| {
+            if menu_item(ui, "New Terminal", "Ctrl+Shift+`") {
+                self.menu_action("workbench.action.terminal.toggleTerminal");
+                ui.close();
+            }
+            if menu_item(ui, "Toggle Terminal", "Ctrl+`") {
+                self.menu_action("workbench.action.togglePanel");
+                ui.close();
+            }
+        });
+        ui.menu_button("Help", |ui| {
+            if menu_item(ui, "Welcome", "") {
+                self.menu_action("help.welcome");
+                ui.close();
+            }
+            if menu_item(ui, "Keyboard Shortcuts", "Ctrl+K Ctrl+S") {
+                self.status = "Keybindings live in the command palette (Ctrl+Shift+P)".into();
+                ui.close();
+            }
+            if menu_item(ui, "About AsCode", "") {
+                self.menu_action("help.about");
+                ui.close();
+            }
         });
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
+    /// Menu entries that are not plain commands.
+    fn menu_action(&mut self, id: &str) {
+        match id {
+            "file.new" => self.new_file(),
+            "view.explorer" => self.show_activity(Activity::Explorer),
+            "view.search" => {
+                self.show_activity(Activity::Search);
+                self.focus_search = true;
+            }
+            "view.sourceControl" => self.show_activity(Activity::SourceControl),
+            "view.run" => self.show_activity(Activity::Run),
+            "view.extensions" => self.show_activity(Activity::Extensions),
+            "view.problems" => {
+                self.panel = true;
+                self.panel_tab = PanelTab::Problems;
+            }
+            "view.output" => {
+                self.panel = true;
+                self.panel_tab = PanelTab::Output;
+            }
+            "selection.all" => {
+                if let Some(doc) = self.open.get_mut(self.active) {
+                    let end = doc.buffer.position_at(doc.text.len());
+                    doc.buffer
+                        .set_cursors(CursorSet::single(Selection::new(Position::ZERO, end)));
+                    doc.text = doc.buffer.text();
+                    doc.dirty = true;
+                    doc.rehighlight();
+                    self.needs_job = true;
+                }
+            }
+            "selection.cursorUp" | "selection.cursorDown" => {
+                self.status = "Multiple cursors come from Ctrl+D or Ctrl+Alt+Up/Down".into()
+            }
+            "help.welcome" => {
+                self.welcome_tab = true;
+                self.show_welcome = true;
+            }
+            "help.readme" => {
+                let readme = self.root.join("README.md");
+                if readme.is_file() {
+                    self.open_path(&readme);
+                } else {
+                    self.status = "This workspace has no README.md".into();
+                }
+            }
+            "help.about" => {
+                self.status = format!(
+                    "AsCode {} - a Rust workbench for desktop and Android",
+                    VERSION
+                )
+            }
+            other => self.run_command(other),
+        }
+    }
+
+    fn show_activity(&mut self, activity: Activity) {
+        self.activity = activity;
+        self.sidebar = true;
+    }
+
+    fn new_file(&mut self) {
+        let mut browser = Browser::open(self.root.clone());
+        browser.new_name = "untitled.md".into();
+        browser.focus_new = true;
+        self.browser = Some(browser);
+    }
+
+    fn close_tab(&mut self, slot: usize) {
+        if slot == 0 {
+            self.welcome_tab = false;
+            self.show_welcome = false;
+            return;
+        }
+        let index = slot - 1;
+        if index >= self.open.len() {
+            return;
+        }
+        let doc = self.open.remove(index);
+        self.tabs.close(&doc.uri);
+        if self.open.is_empty() {
+            self.active = 0;
+            if self.welcome_tab {
+                self.show_welcome = true;
+            }
+        } else {
+            self.active = self.active.min(self.open.len() - 1);
+            self.show_welcome = false;
+        }
+        self.needs_job = true;
+    }
+
+    /// The activity bar: one icon per side bar view, settings at the bottom.
+    fn activity_bar(&mut self, ctx: &egui::Context) {
+        let colors = self.colors;
+        egui::SidePanel::left("activity-bar")
+            .exact_width(ACTIVITY_WIDTH)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(colors.activity_bar))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                ui.add_space(6.0);
+                for activity in [
+                    Activity::Explorer,
+                    Activity::Search,
+                    Activity::SourceControl,
+                    Activity::Run,
+                    Activity::Extensions,
+                ] {
+                    let selected = self.activity == activity && self.sidebar;
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::Vec2::new(ACTIVITY_WIDTH, 46.0),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, colors.hover);
+                    }
+                    if selected {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::Pos2::new(rect.left(), rect.top() + 8.0),
+                                egui::Vec2::new(2.0, rect.height() - 16.0),
+                            ),
+                            0.0,
+                            colors.text,
+                        );
+                    }
+                    let color = if selected { colors.text } else { colors.muted };
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(24.0)),
+                        activity.icon(),
+                        color,
+                        1.2,
+                    );
+                    if response.clicked() {
+                        if selected {
+                            self.sidebar = false;
+                        } else {
+                            self.show_activity(activity);
+                        }
+                    }
+                    response.on_hover_text(activity.tooltip());
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    for (icon, label) in [
+                        (icons::Icon::Settings, "Manage"),
+                        (icons::Icon::Account, "Accounts"),
+                    ] {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::Vec2::new(ACTIVITY_WIDTH, 42.0),
+                            egui::Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, 0.0, colors.hover);
+                        }
+                        icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0)),
+                            icon,
+                            colors.muted,
+                            1.2,
+                        );
+                        if response.clicked() {
+                            self.status = format!("{label} is not implemented yet");
+                        }
+                        response.on_hover_text(label);
+                    }
+                });
+            });
+    }
+
+    fn side_bar(&mut self, ctx: &egui::Context) {
         if !self.sidebar {
             return;
         }
-        egui::SidePanel::left("explorer")
-            .default_width(240.0)
+        let colors = self.colors;
+        let default_width = if ctx.content_rect().width() < 900.0 {
+            230.0
+        } else {
+            280.0
+        };
+        egui::SidePanel::left("side-bar")
+            .resizable(true)
+            .default_width(default_width)
+            .width_range(180.0..=520.0)
+            .frame(egui::Frame::NONE.fill(colors.side_bar))
             .show(ctx, |ui| {
-                ui.heading("Explorer");
-                ui.label(self.root.display().to_string());
-                ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(tree) = self.tree.clone() {
-                        let mut to_open = None;
-                        let active_path = self.active_doc().map(|d| d.path.clone());
-                        tree_node(ui, &tree, 0, &mut to_open, &active_path);
-                        if let Some(path) = to_open {
-                            self.open_path(&path);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(self.activity.title())
+                            .size(11.0)
+                            .color(colors.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        if chrome::icon_button(
+                            ui,
+                            icons::Icon::Ellipsis,
+                            22.0,
+                            colors.muted,
+                            colors.hover,
+                        )
+                        .clicked()
+                        {
+                            self.status = "View actions are not implemented yet".into();
                         }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().top(),
+                    egui::Stroke::new(1.0_f32, colors.border),
+                );
+                match self.activity {
+                    Activity::Explorer => self.explorer_view(ui),
+                    Activity::Search => self.search_view(ui),
+                    Activity::SourceControl => empty_view(
+                        ui,
+                        colors,
+                        "No source control providers registered.",
+                        "AsCode has no Git integration yet; files are edited in place.",
+                    ),
+                    Activity::Run => empty_view(
+                        ui,
+                        colors,
+                        "No debug configurations.",
+                        "Run and Debug needs an adapter for this workspace.",
+                    ),
+                    Activity::Extensions => empty_view(
+                        ui,
+                        colors,
+                        "No extensions installed.",
+                        "Everything in AsCode is built in and written in Rust.",
+                    ),
+                }
+            });
+    }
+
+    fn explorer_view(&mut self, ui: &mut egui::Ui) {
+        let colors = self.colors;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_min_size(
+                            ui.cursor().min + egui::Vec2::new(0.0, 4.0),
+                            egui::Vec2::splat(12.0),
+                        ),
+                        icons::Icon::ChevronDown,
+                        colors.muted,
+                        1.0,
+                    );
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new("OPEN EDITORS")
+                            .size(11.0)
+                            .color(colors.muted),
+                    );
+                });
+
+                let mut select = None;
+                let mut close = None;
+                for index in 0..self.open.len() {
+                    let title = self.open[index].title();
+                    let active = index == self.active && !self.show_welcome;
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        let response = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title).size(13.0).color(if active {
+                                    colors.text
+                                } else {
+                                    colors.muted
+                                }),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if response.clicked() {
+                            select = Some(index);
+                        }
+                        if response.hovered() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(6.0);
+                                    if chrome::icon_button(
+                                        ui,
+                                        icons::Icon::Close,
+                                        18.0,
+                                        colors.muted,
+                                        colors.hover,
+                                    )
+                                    .clicked()
+                                    {
+                                        close = Some(index);
+                                    }
+                                },
+                            );
+                        }
+                    });
+                }
+                if let Some(index) = select {
+                    self.active = index;
+                    self.show_welcome = false;
+                    self.tabs.set_active(index);
+                    self.needs_job = true;
+                }
+                if let Some(index) = close {
+                    self.close_tab(index + 1);
+                }
+
+                ui.add_space(6.0);
+                let name = self
+                    .root
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_uppercase())
+                    .unwrap_or_else(|| "WORKSPACE".into());
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_min_size(
+                            ui.cursor().min + egui::Vec2::new(0.0, 4.0),
+                            egui::Vec2::splat(12.0),
+                        ),
+                        icons::Icon::ChevronDown,
+                        colors.muted,
+                        1.0,
+                    );
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new(name)
+                            .size(11.0)
+                            .strong()
+                            .color(colors.text),
+                    );
+                });
+                if let Some(tree) = self.tree.clone() {
+                    let mut to_open = None;
+                    let active_path = self.active_doc().map(|d| d.path.clone());
+                    tree_node(ui, &tree, 0, &mut to_open, &active_path);
+                    if let Some(path) = to_open {
+                        self.open_path(&path);
+                    }
+                }
+            });
+    }
+
+    fn search_view(&mut self, ui: &mut egui::Ui) {
+        let colors = self.colors;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            let width = (ui.available_width() - 20.0).max(120.0);
+            let response = ui.add_sized(
+                [width, 26.0],
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text("Search")
+                    .margin(egui::Margin::symmetric(6, 4)),
+            );
+            if self.focus_search {
+                response.request_focus();
+                self.focus_search = false;
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            if ui.button("Search").clicked() {
+                let options = SearchOptions::default();
+                self.search_results =
+                    search(&self.root, &self.search_query, &options).unwrap_or_default();
+            }
+            ui.label(
+                egui::RichText::new(format!("{} results", self.search_results.len()))
+                    .size(11.0)
+                    .color(colors.muted),
+            );
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut to_open = None;
+                for result in &self.search_results {
+                    let label = format!(
+                        "{}:{}  {}",
+                        result.path.display(),
+                        result.line + 1,
+                        result.preview
+                    );
+                    if ui
+                        .add(
+                            egui::Label::new(egui::RichText::new(label).size(12.0))
+                                .sense(egui::Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        to_open = Some(result.path.clone());
+                    }
+                }
+                if let Some(path) = to_open {
+                    self.open_path(&path);
+                }
+            });
+    }
+
+    /// The tab strip and breadcrumbs sit inside the editor area, so they are
+    /// added after the side bars.
+    fn tab_strip(&mut self, ctx: &egui::Context) {
+        let colors = self.colors;
+        egui::TopBottomPanel::top("tab-strip")
+            .exact_height(TAB_HEIGHT)
+            .frame(egui::Frame::NONE.fill(colors.tab_bar))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let mut x = rect.left() + 2.0;
+                let mut click: Option<usize> = None;
+                let mut close: Option<usize> = None;
+                let mut tabs: Vec<(usize, String)> = Vec::new();
+                if self.welcome_tab {
+                    tabs.push((0, "Welcome".into()));
+                }
+                for index in 0..self.open.len() {
+                    let title = self.open[index].title();
+                    let title = if self.open[index].dirty {
+                        format!("● {title}")
+                    } else {
+                        title
+                    };
+                    tabs.push((index + 1, title));
+                }
+                for (slot, title) in tabs {
+                    let selected = if slot == 0 {
+                        self.show_welcome
+                    } else {
+                        !self.show_welcome && self.active == slot - 1
+                    };
+                    let font = egui::FontId::proportional(13.0);
+                    let galley = ui.painter().layout_no_wrap(title, font, colors.text);
+                    let width = (galley.size().x + 54.0).clamp(96.0, 220.0);
+                    let tab = egui::Rect::from_min_size(
+                        egui::Pos2::new(x, rect.top()),
+                        egui::Vec2::new(width, TAB_HEIGHT),
+                    );
+                    x += width;
+                    let response =
+                        ui.interact(tab, egui::Id::new(("tab", slot)), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        tab,
+                        0.0,
+                        if selected {
+                            colors.tab_active
+                        } else {
+                            colors.tab_bar
+                        },
+                    );
+                    if selected {
+                        ui.painter().hline(
+                            tab.x_range(),
+                            tab.top() + 0.5,
+                            egui::Stroke::new(1.0_f32, colors.accent),
+                        );
+                    }
+                    ui.painter().vline(
+                        tab.right() - 0.5,
+                        tab.y_range(),
+                        egui::Stroke::new(1.0_f32, colors.border),
+                    );
+                    let text_color = if selected { colors.text } else { colors.muted };
+                    ui.painter().galley(
+                        egui::Pos2::new(tab.left() + 14.0, tab.center().y - galley.size().y / 2.0),
+                        galley,
+                        text_color,
+                    );
+                    let close_rect = egui::Rect::from_center_size(
+                        egui::Pos2::new(tab.right() - 16.0, tab.center().y),
+                        egui::Vec2::splat(20.0),
+                    );
+                    let close_response = ui.interact(
+                        close_rect,
+                        egui::Id::new(("tab-close", slot)),
+                        egui::Sense::click(),
+                    );
+                    if selected || response.hovered() || close_response.hovered() {
+                        if close_response.hovered() {
+                            ui.painter().rect_filled(close_rect, 3.0, colors.hover);
+                        }
+                        icons::paint(
+                            ui.painter(),
+                            close_rect.shrink(4.0),
+                            icons::Icon::Close,
+                            text_color,
+                            1.0,
+                        );
+                    }
+                    if close_response.clicked() {
+                        close = Some(slot);
+                    } else if response.clicked() {
+                        click = Some(slot);
+                    }
+                }
+                // Editor actions on the far right.
+                let actions = egui::Rect::from_min_size(
+                    egui::Pos2::new(rect.right() - 32.0, rect.top()),
+                    egui::Vec2::new(28.0, TAB_HEIGHT),
+                );
+                let response = ui.interact(
+                    actions,
+                    egui::Id::new("editor-actions"),
+                    egui::Sense::click(),
+                );
+                if response.hovered() {
+                    ui.painter().rect_filled(actions, 0.0, colors.hover);
+                }
+                icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(actions.center(), egui::Vec2::splat(16.0)),
+                    icons::Icon::Ellipsis,
+                    colors.muted,
+                    1.0,
+                );
+                if response.clicked() {
+                    self.status = "Editor actions are not implemented yet".into();
+                }
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0_f32, colors.border),
+                );
+                if let Some(slot) = click {
+                    if slot == 0 {
+                        self.show_welcome = true;
+                    } else {
+                        self.active = slot - 1;
+                        self.show_welcome = false;
+                        self.tabs.set_active(self.active);
+                        self.needs_job = true;
+                    }
+                }
+                if let Some(slot) = close {
+                    self.close_tab(slot);
+                }
+            });
+    }
+
+    fn breadcrumbs(&mut self, ctx: &egui::Context) {
+        if self.show_welcome {
+            return;
+        }
+        let Some(path) = self.open.get(self.active).map(|doc| doc.path.clone()) else {
+            return;
+        };
+        let colors = self.colors;
+        egui::TopBottomPanel::top("breadcrumbs")
+            .exact_height(BREADCRUMB_HEIGHT)
+            .frame(egui::Frame::NONE.fill(colors.editor))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(14.0);
+                    let relative = path
+                        .strip_prefix(&self.root)
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|_| path.clone());
+                    let parts: Vec<String> = relative
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    for (index, part) in parts.iter().enumerate() {
+                        if index > 0 {
+                            icons::paint(
+                                ui.painter(),
+                                egui::Rect::from_min_size(
+                                    ui.cursor().min + egui::Vec2::new(0.0, 4.0),
+                                    egui::Vec2::splat(12.0),
+                                ),
+                                icons::Icon::ChevronRight,
+                                colors.muted,
+                                0.9,
+                            );
+                            ui.add_space(14.0);
+                        }
+                        ui.label(egui::RichText::new(part).size(12.0).color(
+                            if index + 1 == parts.len() {
+                                colors.text
+                            } else {
+                                colors.muted
+                            },
+                        ));
                     }
                 });
             });
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let (language, dirty, cursors) = self
+        let colors = self.colors;
+        // Keep the status bar clear of the floating tablet taskbar.
+        #[cfg(target_os = "android")]
+        let reserved = android_ime::system_bar_bottom() as f32 / ctx.pixels_per_point();
+        #[cfg(not(target_os = "android"))]
+        let reserved = 0.0;
+        egui::TopBottomPanel::bottom("status-bar")
+            .exact_height(STATUS_HEIGHT + reserved)
+            .frame(egui::Frame::NONE.fill(colors.status))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let font = egui::FontId::proportional(12.0);
+                // Remote indicator, always present in VS Code.
+                let remote = egui::Rect::from_min_size(rect.min, egui::Vec2::splat(STATUS_HEIGHT));
+                ui.painter()
+                    .rect_filled(remote, 0.0, egui::Color32::from_rgb(0x16, 0x82, 0x5D));
+                icons::paint(
+                    ui.painter(),
+                    remote.shrink(4.0),
+                    icons::Icon::Remote,
+                    colors.status_text,
+                    1.0,
+                );
+                let mut x = remote.right();
+                let mut left_item = |ui: &mut egui::Ui, text: &str, icon: Option<icons::Icon>| {
+                    let galley = ui.painter().layout_no_wrap(
+                        text.to_owned(),
+                        font.clone(),
+                        colors.status_text,
+                    );
+                    let width = galley.size().x + if icon.is_some() { 26.0 } else { 18.0 };
+                    let item = egui::Rect::from_min_size(
+                        egui::Pos2::new(x, rect.top()),
+                        egui::Vec2::new(width, STATUS_HEIGHT),
+                    );
+                    x += width;
+                    let response = ui.interact(
+                        item,
+                        egui::Id::new(("status-left", text)),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter()
+                            .rect_filled(item, 0.0, egui::Color32::from_white_alpha(30));
+                    }
+                    let mut text_x = item.left() + 9.0;
+                    if let Some(icon) = icon {
+                        icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                egui::Pos2::new(item.left() + 12.0, item.center().y),
+                                egui::Vec2::splat(13.0),
+                            ),
+                            icon,
+                            colors.status_text,
+                            1.0,
+                        );
+                        text_x = item.left() + 22.0;
+                    }
+                    ui.painter().galley(
+                        egui::Pos2::new(text_x, item.center().y - galley.size().y / 2.0),
+                        galley,
+                        colors.status_text,
+                    );
+                    response
+                };
+                let branch = if self.root.join(".git").exists() {
+                    "main".to_string()
+                } else {
+                    self.root
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "workspace".into())
+                };
+                left_item(ui, &branch, Some(icons::Icon::Branch));
+                left_item(ui, "0", Some(icons::Icon::Error));
+                left_item(ui, "0", Some(icons::Icon::Warning));
+
+                let mut xr = rect.right();
+                let mut right_item = |ui: &mut egui::Ui,
+                                      text: &str,
+                                      icon: Option<icons::Icon>,
+                                      id: &str| {
+                    let galley = ui.painter().layout_no_wrap(
+                        text.to_owned(),
+                        font.clone(),
+                        colors.status_text,
+                    );
+                    let width = galley.size().x + if icon.is_some() { 26.0 } else { 18.0 };
+                    let item = egui::Rect::from_min_size(
+                        egui::Pos2::new(xr - width, rect.top()),
+                        egui::Vec2::new(width, STATUS_HEIGHT),
+                    );
+                    xr -= width;
+                    let response = ui.interact(
+                        item,
+                        egui::Id::new(("status-right", id)),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter()
+                            .rect_filled(item, 0.0, egui::Color32::from_white_alpha(30));
+                    }
+                    if let Some(icon) = icon {
+                        icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_center_size(item.center(), egui::Vec2::splat(13.0)),
+                            icon,
+                            colors.status_text,
+                            1.0,
+                        );
+                    } else {
+                        ui.painter().galley(
+                            egui::Pos2::new(
+                                item.left() + 9.0,
+                                item.center().y - galley.size().y / 2.0,
+                            ),
+                            galley,
+                            colors.status_text,
+                        );
+                    }
+                    response
+                };
+                right_item(ui, "", Some(icons::Icon::Bell), "bell");
+                right_item(ui, "", Some(icons::Icon::Feedback), "feedback");
+                let (language, dirty) = self
                     .active_doc()
-                    .map(|d| (d.language.clone(), d.dirty, d.buffer.cursors().len()))
-                    .unwrap_or_default();
-                let compact = ui.available_width() < 760.0;
-                ui.label(format!(
-                    "Ln {}, Col {}",
-                    self.cursor.line + 1,
-                    self.cursor.character + 1
-                ));
-                ui.separator();
-                ui.label(language);
-                ui.separator();
-                ui.label(if dirty { "Modified" } else { "Saved" });
-                if !compact {
-                    ui.separator();
-                    ui.label(format!("{cursors} cursor(s)"));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(&self.status);
-                });
+                    .map(|doc| (doc.language.clone(), doc.dirty))
+                    .unwrap_or_else(|| ("Plain Text".into(), false));
+                right_item(ui, &language, None, "language");
+                right_item(ui, "LF", None, "eol");
+                right_item(ui, "UTF-8", None, "encoding");
+                right_item(
+                    ui,
+                    &format!("Spaces: {}", self.settings.tab_size()),
+                    None,
+                    "indent",
+                );
+                right_item(
+                    ui,
+                    &format!(
+                        "Ln {}, Col {}",
+                        self.cursor.line + 1,
+                        self.cursor.character + 1
+                    ),
+                    None,
+                    "position",
+                );
+                let _ = dirty;
             });
-        });
     }
 
     fn panel(&mut self, ctx: &egui::Context) {
         if !self.panel {
             return;
         }
+        let colors = self.colors;
         egui::TopBottomPanel::bottom("panel")
             .resizable(true)
             .default_height(200.0)
+            .frame(egui::Frame::NONE.fill(colors.panel))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.add_space(8.0);
                     for (tab, label) in [
-                        (PanelTab::Problems, "Problems"),
-                        (PanelTab::Output, "Output"),
-                        (PanelTab::Search, "Search"),
-                        (PanelTab::Terminal, "Terminal"),
+                        (PanelTab::Problems, "PROBLEMS"),
+                        (PanelTab::Output, "OUTPUT"),
+                        (PanelTab::Terminal, "TERMINAL"),
                     ] {
-                        if ui.selectable_label(self.panel_tab == tab, label).clicked() {
+                        let selected = self.panel_tab == tab;
+                        let response = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(label).size(11.0).color(if selected {
+                                    colors.text
+                                } else {
+                                    colors.muted
+                                }),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if selected {
+                            ui.painter().hline(
+                                response.rect.x_range(),
+                                response.rect.bottom() + 2.0,
+                                egui::Stroke::new(1.0_f32, colors.accent),
+                            );
+                        }
+                        if response.clicked() {
                             self.panel_tab = tab;
                             if tab == PanelTab::Terminal {
                                 self.ensure_terminal();
                             }
-                            if tab == PanelTab::Search {
-                                self.focus_search = true;
-                            }
                         }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        if chrome::icon_button(
+                            ui,
+                            icons::Icon::Close,
+                            20.0,
+                            colors.muted,
+                            colors.hover,
+                        )
+                        .clicked()
+                        {
+                            self.panel = false;
+                        }
+                        if chrome::icon_button(
+                            ui,
+                            icons::Icon::Ellipsis,
+                            20.0,
+                            colors.muted,
+                            colors.hover,
+                        )
+                        .clicked()
+                        {
+                            self.status = "Panel actions are not implemented yet".into();
+                        }
+                    });
                 });
-                ui.separator();
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().top(),
+                    egui::Stroke::new(1.0_f32, colors.border),
+                );
+                ui.add_space(4.0);
                 match self.panel_tab {
                     PanelTab::Problems => {
-                        ui.label("No problems have been detected in the workspace.");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "No problems have been detected in the workspace.",
+                                )
+                                .size(12.0)
+                                .color(colors.muted),
+                            );
+                        });
                     }
                     PanelTab::Output => {
-                        ui.label(&self.status);
-                    }
-                    PanelTab::Search => {
-                        let mut run = false;
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label("Find:");
-                            let width = (ui.available_width() - 96.0).max(120.0);
-                            let response = ui.add_sized(
-                                [width, 30.0],
-                                egui::TextEdit::singleline(&mut self.search_query)
-                                    .hint_text("search the workspace"),
-                            );
-                            if self.focus_search {
-                                response.request_focus();
-                                self.focus_search = false;
-                            }
-                            run |= response.changed();
-                            run |= ui.button("Search").clicked();
-                        });
-                        if run {
-                            let options = SearchOptions::default();
-                            self.search_results = search(&self.root, &self.search_query, &options)
-                                .unwrap_or_default();
-                        }
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            let mut to_open = None;
-                            for result in &self.search_results {
-                                let label = format!(
-                                    "{}:{}  {}",
-                                    result.path.display(),
-                                    result.line + 1,
-                                    result.preview
-                                );
-                                if ui.selectable_label(false, label).clicked() {
-                                    to_open = Some(result.path.clone());
-                                }
-                            }
-                            if let Some(path) = to_open {
-                                self.open_path(&path);
-                            }
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new(&self.status).size(12.0));
                         });
                     }
                     PanelTab::Terminal => {
                         self.poll_terminal();
                         egui::ScrollArea::vertical()
                             .stick_to_bottom(true)
-                            .max_height(120.0)
+                            .max_height(130.0)
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&self.terminal_output).monospace(),
+                                        egui::RichText::new(&self.terminal_output)
+                                            .monospace()
+                                            .size(12.0),
                                     )
                                     .selectable(false),
                                 );
@@ -1106,6 +2202,7 @@ impl EditorApp {
                         let response = ui.add(
                             egui::TextEdit::singleline(&mut self.terminal_input)
                                 .hint_text("shell command")
+                                .font(egui::FontId::monospace(12.0))
                                 .desired_width(f32::INFINITY),
                         );
                         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1121,139 +2218,236 @@ impl EditorApp {
     }
 
     fn editor(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.open.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(72.0);
-                    ui.heading("AsCode");
-                    ui.label("A Rust workbench for desktop and Android.");
-                    ui.add_space(12.0);
-                    if ui
-                        .add_sized([220.0, 42.0], egui::Button::new("Open a file"))
-                        .clicked()
-                    {
-                        self.browser = Some(Browser::open(self.root.clone()));
-                    }
-                    ui.add_space(6.0);
-                    if ui
-                        .add_sized([220.0, 42.0], egui::Button::new("New file"))
-                        .clicked()
-                    {
-                        let mut browser = Browser::open(self.root.clone());
-                        browser.new_name = "untitled.md".into();
-                        browser.focus_new = true;
-                        self.browser = Some(browser);
-                    }
-                    ui.add_space(12.0);
-                    ui.label("Workspace: ".to_string() + &self.root.display().to_string());
-                });
-                return;
-            }
-            let theme = self.theme.clone();
-            let font_size = self.settings.get_i64("editor.fontSize").unwrap_or(14) as f32;
-            let Some(doc) = self.open.get_mut(self.active) else {
-                return;
-            };
-            if self.needs_job {
-                doc.rehighlight();
-                doc.rebuild_job(&theme, font_size);
-            }
-            let job = doc.highlight_job.clone();
-            let text = &mut doc.text;
-            let mut layouter = move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
-                ui.painter().layout_job(job.clone())
-            };
-            let editor_height = ui.available_height();
-            egui::ScrollArea::both()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        let line_count = doc.buffer.line_count();
-                        let mut numbers = String::with_capacity(line_count as usize * 4);
-                        for line in 1..=line_count {
-                            numbers.push_str(&format!("{line:>5}\n"));
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(numbers)
-                                    .monospace()
-                                    .size(font_size)
-                                    .color(parse_color(&theme.gutter).unwrap_or(Color32::GRAY)),
-                            )
-                            .selectable(false),
+        let colors = self.colors;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(colors.editor))
+            .show(ctx, |ui| {
+                if self.show_welcome {
+                    self.welcome(ui);
+                    return;
+                }
+                if self.open.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(96.0);
+                        ui.label(
+                            egui::RichText::new("No editors are open")
+                                .size(16.0)
+                                .color(colors.muted),
                         );
-                        let output = egui::TextEdit::multiline(text)
-                            .font(egui::FontId::monospace(font_size))
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(30)
-                            .min_size(egui::vec2(0.0, editor_height))
-                            .lock_focus(true)
-                            .layouter(&mut layouter)
-                            .show(ui);
-                        if let Some(range) = output.cursor_range {
-                            let char_index = range.primary.index;
-                            let byte = text
-                                .char_indices()
-                                .nth(char_index)
-                                .map(|(b, _)| b)
-                                .unwrap_or(text.len());
-                            self.cursor = doc.buffer.position_at(byte);
-                        }
-                        if output.response.changed() {
-                            self.needs_job = true;
+                        ui.add_space(8.0);
+                        if ui.add(egui::Link::new("Show the welcome page")).clicked() {
+                            self.welcome_tab = true;
+                            self.show_welcome = true;
                         }
                     });
-                });
-            doc.sync_from_editor();
-            if doc.dirty {
-                self.tabs.mark_dirty(&doc.uri, true);
-            }
-            if self.needs_job {
-                doc.rehighlight();
-                doc.rebuild_job(&theme, font_size);
-                self.needs_job = false;
-            }
-        });
-    }
-
-    /// Touch-first toolbar. Android has no F1/F10 and often no hardware
-    /// keyboard, so every essential action needs a visible button.
-    fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let height = 34.0;
-                let button = |ui: &mut egui::Ui, width: f32, label: &str| {
-                    ui.add_sized([width, height], egui::Button::new(label))
-                        .clicked()
+                    return;
+                }
+                let theme = self.theme.clone();
+                let font_size = self.settings.get_i64("editor.fontSize").unwrap_or(14) as f32;
+                let Some(doc) = self.open.get_mut(self.active) else {
+                    return;
                 };
-                if button(ui, 64.0, "Menu") {
-                    self.sidebar = !self.sidebar;
+                if self.needs_job {
+                    doc.rehighlight();
+                    doc.rebuild_job(&theme, font_size);
                 }
-                if button(ui, 76.0, "Open") {
-                    self.browser = Some(Browser::open(self.root.clone()));
+                let job = doc.highlight_job.clone();
+                let text = &mut doc.text;
+                let mut layouter =
+                    move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
+                        ui.painter().layout_job(job.clone())
+                    };
+                let editor_height = ui.available_height();
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let line_count = doc.buffer.line_count();
+                            let mut numbers = String::with_capacity(line_count as usize * 4);
+                            for line in 1..=line_count {
+                                numbers.push_str(&format!("{line:>5}\n"));
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(numbers)
+                                        .monospace()
+                                        .size(font_size)
+                                        .color(parse_color(&theme.gutter).unwrap_or(Color32::GRAY)),
+                                )
+                                .selectable(false),
+                            );
+                            let output = egui::TextEdit::multiline(text)
+                                .font(egui::FontId::monospace(font_size))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(30)
+                                .min_size(egui::vec2(0.0, editor_height))
+                                .lock_focus(true)
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            if let Some(range) = output.cursor_range {
+                                let char_index = range.primary.index;
+                                let byte = text
+                                    .char_indices()
+                                    .nth(char_index)
+                                    .map(|(b, _)| b)
+                                    .unwrap_or(text.len());
+                                self.cursor = doc.buffer.position_at(byte);
+                            }
+                            if output.response.changed() {
+                                self.needs_job = true;
+                            }
+                        });
+                    });
+                doc.sync_from_editor();
+                if doc.dirty {
+                    self.tabs.mark_dirty(&doc.uri, true);
                 }
-                if button(ui, 70.0, "New") {
-                    let mut browser = Browser::open(self.root.clone());
-                    browser.new_name = "untitled.md".into();
-                    browser.focus_new = true;
-                    self.browser = Some(browser);
-                }
-                if button(ui, 70.0, "Save") {
-                    self.save(false);
-                }
-                if button(ui, 76.0, "Cmds") {
-                    self.open_palette(PaletteMode::Commands);
-                }
-                if button(ui, 70.0, "Find") {
-                    self.panel = true;
-                    self.panel_tab = PanelTab::Search;
-                    self.focus_search = true;
-                }
-                if button(ui, 70.0, "Term") {
-                    self.run_command("workbench.action.terminal.toggleTerminal");
+                if self.needs_job {
+                    doc.rehighlight();
+                    doc.rebuild_job(&theme, font_size);
+                    self.needs_job = false;
                 }
             });
-        });
+    }
+
+    /// The welcome tab: VS Code's start page, rebranded.
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        let colors = self.colors;
+        let mut action: Option<&'static str> = None;
+        let mut show_on_startup = self.welcome_on_startup;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    let (mark_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
+                    icons::mark(ui.painter(), mark_rect);
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("AsCode").size(30.0).color(colors.text));
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Editing evolved")
+                            .size(15.0)
+                            .color(colors.muted),
+                    );
+                });
+                ui.add_space(24.0);
+                let width = ui.available_width().min(860.0);
+                if width < 640.0 {
+                    // One column: the two-column layout does not survive a
+                    // phone-sized editor area.
+                    let margin = ((ui.available_width() - width) * 0.5).max(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(margin);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(width - 2.0 * margin);
+                            self.welcome_start(ui, &mut action);
+                            ui.add_space(22.0);
+                            self.welcome_learn(ui, &mut action);
+                        });
+                    });
+                } else {
+                    let margin = ((ui.available_width() - width) * 0.5).max(12.0);
+                    let column = width * 0.46;
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(margin);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(column);
+                            ui.set_min_width(column);
+                            self.welcome_start(ui, &mut action);
+                        });
+                        ui.add_space(36.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(column);
+                            ui.set_min_width(column);
+                            self.welcome_learn(ui, &mut action);
+                        });
+                    });
+                }
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    ui.checkbox(&mut show_on_startup, "Show welcome page on startup");
+                });
+                ui.add_space(20.0);
+            });
+        if show_on_startup != self.welcome_on_startup {
+            self.welcome_on_startup = show_on_startup;
+            self.settings.set(
+                "workbench.startupEditor",
+                serde_json::Value::Bool(show_on_startup),
+            );
+            save_settings(&self.settings);
+        }
+        if let Some(action) = action {
+            self.menu_action(action);
+        }
+    }
+
+    fn welcome_start(&mut self, ui: &mut egui::Ui, action: &mut Option<&'static str>) {
+        let colors = self.colors;
+        section(ui, "Start", colors);
+        for (label, id) in [
+            ("New File...", "file.new"),
+            ("Open File...", "workbench.action.files.openFile"),
+            ("Open Folder...", "file.openFolder"),
+            ("Clone Git Repository...", "git.clone"),
+            ("Connect to...", "remote.connect"),
+        ] {
+            if start_link(ui, label, colors) {
+                *action = Some(id);
+            }
+        }
+        ui.add_space(22.0);
+        section(ui, "Recent", colors);
+        if self.open.is_empty() {
+            ui.label(
+                egui::RichText::new("You have no recently opened files.")
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+        }
+        let mut open: Option<usize> = None;
+        for (index, doc) in self.open.iter().enumerate() {
+            if start_link(ui, &doc.title(), colors) {
+                open = Some(index);
+            }
+        }
+        if let Some(index) = open {
+            self.active = index;
+            self.show_welcome = false;
+            self.needs_job = true;
+        }
+    }
+
+    fn welcome_learn(&mut self, ui: &mut egui::Ui, action: &mut Option<&'static str>) {
+        let colors = self.colors;
+        section(ui, "Recommended", colors);
+        card(
+            ui,
+            colors,
+            "AsCode Guide",
+            "Everything this workbench can do, from the command palette to the built-in terminal.",
+            action,
+            "help.readme",
+        );
+        ui.add_space(20.0);
+        section(ui, "Walkthroughs", colors);
+        for (title, subtitle) in [
+            (
+                "Get Started with AsCode",
+                "Your first ten minutes in the workbench",
+            ),
+            ("Learn the Fundamentals", "Editing, search and the terminal"),
+            (
+                "Boost your Productivity",
+                "Keybindings and the command palette",
+            ),
+        ] {
+            if walkthrough(ui, colors, title, subtitle) {
+                *action = Some("help.readme");
+            }
+        }
     }
 
     fn browser_window(&mut self, ctx: &egui::Context) {
@@ -1441,6 +2635,137 @@ impl EditorApp {
     }
 }
 
+// ------------------------------------------------------------------ helpers
+
+fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> bool {
+    // Drawn by hand: a button centres its label and lets the shortcut run past
+    // the popup, which clipped the right column.
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(248.0, 22.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let painter = ui.painter();
+    let font = egui::FontId::proportional(13.0);
+    painter.text(
+        egui::Pos2::new(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        ui.visuals().text_color(),
+    );
+    if !shortcut.is_empty() {
+        painter.text(
+            egui::Pos2::new(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            font,
+            ui.visuals().weak_text_color(),
+        );
+    }
+    response.clicked()
+}
+
+fn section(ui: &mut egui::Ui, title: &str, colors: chrome::Colors) {
+    ui.label(egui::RichText::new(title).size(14.0).color(colors.text));
+    ui.add_space(2.0);
+}
+
+fn start_link(ui: &mut egui::Ui, label: &str, colors: chrome::Colors) -> bool {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+        icons::paint(
+            ui.painter(),
+            rect,
+            icons::Icon::ChevronRight,
+            colors.link,
+            1.0,
+        );
+        ui.add(egui::Link::new(
+            egui::RichText::new(label).size(13.0).color(colors.link),
+        ))
+        .clicked()
+    })
+    .inner
+}
+
+fn card(
+    ui: &mut egui::Ui,
+    colors: chrome::Colors,
+    title: &str,
+    body: &str,
+    action: &mut Option<&'static str>,
+    id: &'static str,
+) {
+    egui::Frame::NONE
+        .fill(colors.hover)
+        .stroke(egui::Stroke::new(1.0_f32, colors.border))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(title).size(13.0).color(colors.text));
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(body).size(12.0).color(colors.muted));
+            ui.add_space(6.0);
+            if ui
+                .add(egui::Link::new(
+                    egui::RichText::new("Open the guide")
+                        .size(12.0)
+                        .color(colors.link),
+                ))
+                .clicked()
+            {
+                *action = Some(id);
+            }
+        });
+}
+
+fn walkthrough(ui: &mut egui::Ui, colors: chrome::Colors, title: &str, subtitle: &str) -> bool {
+    let response = egui::Frame::NONE
+        .fill(colors.hover)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 22.0).max(120.0));
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
+                icons::paint(ui.painter(), rect, icons::Icon::Debug, colors.accent, 1.2);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(title).size(13.0).color(colors.text));
+                    ui.label(egui::RichText::new(subtitle).size(11.0).color(colors.muted));
+                });
+            });
+        })
+        .response;
+    let response = response.interact(egui::Sense::click());
+    response.clicked()
+}
+
+fn empty_view(ui: &mut egui::Ui, colors: chrome::Colors, title: &str, body: &str) {
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(title).size(12.0).color(colors.text));
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(body).size(11.0).color(colors.muted));
+        });
+    });
+}
+
+/// Persist the settings file next to the user's other AsCode state.
+fn save_settings(settings: &Settings) {
+    let paths = ascode_platform::PlatformPaths::resolve();
+    let file = paths.settings_file();
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(error) = std::fs::write(&file, settings.to_pretty_string()) {
+        log::warn!("cannot write {}: {error}", file.display());
+    }
+}
+
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let rect = ctx.content_rect();
@@ -1460,12 +2785,19 @@ impl eframe::App for EditorApp {
                     .show(ctx, |_| {});
             }
         }
+        // Android drops the surface while a system dialog is up; a slow
+        // heartbeat keeps the window from staying black afterwards.
+        if cfg!(target_os = "android") {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         self.handle_shortcuts(ctx);
-        self.toolbar(ctx);
-        self.top_bar(ctx);
+        self.title_bar(ctx);
         self.status_bar(ctx);
-        self.sidebar(ctx);
+        self.activity_bar(ctx);
+        self.side_bar(ctx);
         self.panel(ctx);
+        self.tab_strip(ctx);
+        self.breadcrumbs(ctx);
         self.editor(ctx);
         self.palette_window(ctx);
         self.browser_window(ctx);

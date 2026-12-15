@@ -13,6 +13,7 @@ name = "ascode-gui"
 path = "src/main.rs"
 
 [dependencies]
+serde_json = { workspace = true }
 egui = "0.33"
 log = "0.4"
 ascode-text = { path = "../ascode-text" }
