@@ -303,16 +303,38 @@ pub fn startup_app(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
 pub mod android_ime {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static IME_PX: AtomicU32 = AtomicU32::new(0);
-    static LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
-    static FAILURES: AtomicU32 = AtomicU32::new(0);
+    static BOTTOM: AtomicU32 = AtomicU32::new(0);
 
     pub fn set_activity(pointer: *mut c_void) {
         ACTIVITY.store(pointer, Ordering::Relaxed);
+        start_inset_poller();
+    }
+
+    /// Inset queries are JNI round trips. Doing them on the event loop thread
+    /// stalls input dispatch long enough for the system to ANR the window, so
+    /// a background thread polls them and the workbench only reads atomics.
+    fn start_inset_poller() {
+        static STARTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if ACTIVITY.load(Ordering::Relaxed).is_null() {
+                continue;
+            }
+            let ime = query();
+            IME_PX.store(ime, Ordering::Relaxed);
+            let bottom = query_system_bar_bottom();
+            if BOTTOM.swap(bottom, Ordering::Relaxed) != bottom {
+                log::info!("system bar bottom inset: {bottom}px");
+            }
+        });
     }
 
     fn query() -> u32 {
@@ -409,20 +431,6 @@ pub mod android_ime {
     /// or the user switches navigation mode, and a stale zero leaves the status
     /// bar underneath the taskbar.
     pub fn system_bar_bottom() -> u32 {
-        static BOTTOM: AtomicU32 = AtomicU32::new(0);
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        let mut last = match LAST.lock() {
-            Ok(last) => last,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let now = Instant::now();
-        if last.is_none_or(|at| now.duration_since(at) > Duration::from_millis(500)) {
-            *last = Some(now);
-            let bottom = query_system_bar_bottom();
-            if BOTTOM.swap(bottom, Ordering::Relaxed) != bottom {
-                log::info!("system bar bottom inset: {bottom}px");
-            }
-        }
         BOTTOM.load(Ordering::Relaxed)
     }
 
@@ -492,27 +500,6 @@ pub mod android_ime {
     }
 
     pub fn ime_height_px() -> u32 {
-        // A device that rejects the inset query should not be asked again on
-        // every frame.
-        if FAILURES.load(Ordering::Relaxed) >= 5 {
-            return 0;
-        }
-        let mut last = match LAST_POLL.lock() {
-            Ok(last) => last,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let now = Instant::now();
-        let due = last.is_none_or(|at| now.duration_since(at) > Duration::from_millis(120));
-        if due {
-            *last = Some(now);
-            let height = query();
-            IME_PX.store(height, Ordering::Relaxed);
-            if height == 0 {
-                FAILURES.fetch_add(1, Ordering::Relaxed);
-            } else {
-                FAILURES.store(0, Ordering::Relaxed);
-            }
-        }
         IME_PX.load(Ordering::Relaxed)
     }
 }
