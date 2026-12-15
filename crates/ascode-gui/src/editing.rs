@@ -236,6 +236,172 @@ pub fn problems(code: &[String], raw: &[String]) -> Vec<Problem> {
     out
 }
 
+/// Absolute char offset of a `line`/`character` position, clamped to `text`.
+pub fn char_index(text: &str, line: u32, character: u32) -> usize {
+    let mut index = 0usize;
+    for (current, content) in text.split('\n').enumerate() {
+        if current as u32 == line {
+            let width = content.chars().count();
+            return index + width.min(character as usize);
+        }
+        index += content.chars().count() + 1;
+    }
+    text.chars().count()
+}
+
+/// The char range a problem covers, kept inside its own line so the box never
+/// wraps onto the next one.
+pub fn problem_span(text: &str, problem: &Problem) -> (usize, usize) {
+    let start = char_index(text, problem.line, problem.character);
+    let width = text
+        .split('\n')
+        .nth(problem.line as usize)
+        .map(|line| line.chars().count())
+        .unwrap_or(0);
+    let available = width.saturating_sub(problem.character as usize).max(1);
+    let length = (problem.length as usize).clamp(1, available);
+    (start, start + length)
+}
+
+/// Whether `a` and `b` differ by one insertion, deletion, substitution or
+/// transposition of adjacent characters, i.e. Damerau distance one.
+fn one_edit_apart(a: &str, b: &str) -> bool {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    match a.len().abs_diff(b.len()) {
+        0 => {
+            let diff: Vec<usize> = a
+                .iter()
+                .zip(&b)
+                .enumerate()
+                .filter(|(_, (x, y))| x != y)
+                .map(|(i, _)| i)
+                .collect();
+            match diff.as_slice() {
+                [_] => true,
+                // `retrun` and `improt` are transpositions, not two typos.
+                [first, second] => {
+                    second == &(first + 1) && a[*first] == b[*second] && a[*second] == b[*first]
+                }
+                _ => false,
+            }
+        }
+        1 => {
+            let (short, long) = if a.len() < b.len() { (&a, &b) } else { (&b, &a) };
+            let mut i = 0;
+            while i < short.len() && short[i] == long[i] {
+                i += 1;
+            }
+            short[i..] == long[i + 1..]
+        }
+        _ => false,
+    }
+}
+
+/// Names the document declares itself. A declaration is the authoritative
+/// spelling, so anything one edit away from it and used once is a typo.
+fn declared_names(code: &[String]) -> Vec<String> {
+    const DECLS: &[&str] = &[
+        "fn", "let", "const", "struct", "enum", "trait", "type", "class", "def", "function",
+        "var", "interface", "impl", "mod",
+    ];
+    let mut out = Vec::new();
+    for line in code {
+        let mut tokens = line.split_whitespace().peekable();
+        while let Some(token) = tokens.next() {
+            let bare = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            if !DECLS.contains(&bare) {
+                continue;
+            }
+            while tokens.peek().is_some_and(|next| matches!(*next, "mut" | "ref")) {
+                tokens.next();
+            }
+            if let Some(next) = tokens.next() {
+                let name: String = next
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Identifiers one edit away from a keyword, a type, or a word the same
+/// document uses consistently: `retrun`, `improt`, `pritnln`.
+///
+/// The five character minimum and the "used once" rule are what keep real
+/// identifiers such as `form` from being reported.
+pub fn keyword_typos(code: &[String], known: &[&'static str]) -> Vec<Problem> {
+    let mut declared = declared_names(code);
+    declared.sort();
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut candidates: Vec<(u32, u32, String)> = Vec::new();
+    for (line_index, line) in code.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if !chars[i].is_alphabetic() && chars[i] != '_' {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let seen = counts.entry(word.clone()).or_insert(0);
+            *seen += 1;
+            if *seen == 1
+                && word.chars().count() >= 5
+                && !known.contains(&word.as_str())
+                && !declared.contains(&word)
+            {
+                candidates.push((line_index as u32, start as u32, word));
+            }
+        }
+    }
+    // Sorted so the same document always yields the same suggestion.
+    let mut repeated: Vec<&String> = counts
+        .iter()
+        .filter(|(_, count)| **count >= 2)
+        .map(|(word, _)| word)
+        .collect();
+    repeated.sort();
+    candidates
+        .into_iter()
+        .filter(|(_, _, word)| counts.get(word).copied().unwrap_or(0) == 1)
+        .filter_map(|(line, character, word)| {
+            let best = known
+                .iter()
+                .copied()
+                .find(|known| one_edit_apart(&word, known))
+                .or_else(|| {
+                    declared
+                        .iter()
+                        .find(|other| one_edit_apart(&word, other))
+                        .map(|other| other.as_str())
+                })
+                .or_else(|| {
+                    repeated
+                        .iter()
+                        .find(|other| one_edit_apart(&word, other))
+                        .map(|other| other.as_str())
+                })?;
+            Some(Problem {
+                line,
+                character,
+                message: format!("Unknown word '{word}'. Did you mean '{best}'?"),
+                severity: Severity::Error,
+                length: word.chars().count() as u32,
+            })
+        })
+        .collect()
+}
+
 /// Find the bracket matching the one at `caret`, if the caret touches one.
 ///
 /// Returns the two char offsets to highlight.
@@ -420,5 +586,109 @@ mod tests {
     #[test]
     fn unclosed_bracket_has_no_match() {
         assert_eq!(matching_brackets("f(a", 1), None);
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn char_index_counts_across_lines() {
+        let text = "abc\ndefg\nhi";
+        assert_eq!(char_index(text, 0, 1), 1);
+        assert_eq!(char_index(text, 1, 0), 4);
+        assert_eq!(char_index(text, 2, 2), 11);
+        assert_eq!(char_index(text, 2, 99), 11);
+        assert_eq!(char_index(text, 9, 0), 11);
+    }
+
+    #[test]
+    fn span_stays_on_its_line() {
+        let text = "fn main() {\n    let x = 1;\n}";
+        let problem = Problem {
+            line: 1,
+            character: 14,
+            message: String::new(),
+            severity: Severity::Warning,
+            length: 40,
+        };
+        let (start, end) = problem_span(text, &problem);
+        assert_eq!(start, 12 + 14);
+        assert_eq!(end, 12 + 15);
+    }
+
+    #[test]
+    fn typos_are_one_edit_from_a_keyword() {
+        let known: &[&'static str] = &["return", "import", "function", "const"];
+        let code = vec!["retrun x;".to_string()];
+        let found = keyword_typos(&code, known);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].character, 0);
+        assert_eq!(found[0].length, 6);
+        assert!(found[0].message.contains("return"));
+    }
+
+    #[test]
+    fn a_word_used_twice_is_not_a_typo() {
+        let known: &[&'static str] = &["return"];
+        let code = vec!["retrun = 1;".to_string(), "retrun = 2;".to_string()];
+        assert!(keyword_typos(&code, known).is_empty());
+    }
+
+    #[test]
+    fn short_words_are_left_alone() {
+        let known: &[&'static str] = &["for", "fn"];
+        let code = vec!["form".to_string(), "fun".to_string()];
+        assert!(keyword_typos(&code, known).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod typo_neighbour_tests {
+    use super::*;
+
+    #[test]
+    fn a_misspelled_identifier_is_matched_against_the_documents_own_words() {
+        let code = vec![
+            "println!(\"a\");".to_string(),
+            "println!(\"b\");".to_string(),
+            "pritnln!(\"c\");".to_string(),
+        ];
+        let found = keyword_typos(&code, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].line, 2);
+        assert!(found[0].message.contains("println"));
+    }
+
+    #[test]
+    fn one_off_words_are_not_reported() {
+        let code = vec!["alpha beta gamma".to_string()];
+        assert!(keyword_typos(&code, &[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod typo_declaration_tests {
+    use super::*;
+
+    #[test]
+    fn a_call_that_misses_a_declared_name_is_a_typo() {
+        let code = vec![
+            "fn calculate_total(a: i32) -> i32 {".to_string(),
+            "    a".to_string(),
+            "}".to_string(),
+            "let total = calcluate_total(1);".to_string(),
+        ];
+        let found = keyword_typos(&code, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].line, 3);
+        assert!(found[0].message.contains("calculate_total"));
+    }
+
+    #[test]
+    fn declarations_are_not_typos_of_each_other() {
+        let code = vec!["fn foo_bar() {}".to_string(), "fn foo_baz() {}".to_string()];
+        assert!(keyword_typos(&code, &[]).is_empty());
     }
 }

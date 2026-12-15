@@ -2856,6 +2856,33 @@ impl EditorApp {
                 egui::pos2(caret_rect.left() + 4000.0, caret_rect.bottom()),
             );
             painter.rect_filled(row, 0.0, egui::Color32::from_white_alpha(6));
+            let error_red = egui::Color32::from_rgb(0xF1, 0x4C, 0x4C);
+            let warning_amber = egui::Color32::from_rgb(0xCC, 0xA7, 0x00);
+            for problem in &self.problems {
+                let (start, end) = editing::problem_span(text, problem);
+                let from = output
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(start))
+                    .translate(output.galley_pos.to_vec2());
+                let to = output
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(end))
+                    .translate(output.galley_pos.to_vec2());
+                let box_rect = egui::Rect::from_min_max(
+                    from.min,
+                    egui::pos2(
+                        to.min.x.max(from.min.x + 7.0),
+                        from.min.y + from.height(),
+                    ),
+                );
+                let color = if problem.is_error() { error_red } else { warning_amber };
+                painter.rect_stroke(
+                    box_rect.expand(1.0),
+                    2.0,
+                    egui::Stroke::new(1.5_f32, color),
+                    egui::StrokeKind::Outside,
+                );
+            }
             if let Some((open_at, close_at)) = editing::matching_brackets(text, caret_index) {
                 for at in [open_at, close_at] {
                     let at_rect = output
@@ -3438,7 +3465,12 @@ impl EditorApp {
         self.problems_key = key;
         let raw: Vec<String> = doc.text.split('\n').map(|line| line.to_string()).collect();
         let code = editing::code_only(&doc.tokens);
-        self.problems = editing::problems(&code, &raw);
+        let mut known: Vec<&'static str> = doc.highlighter.keywords().to_vec();
+        known.extend_from_slice(doc.highlighter.types());
+        let mut found = editing::problems(&code, &raw);
+        found.extend(editing::keyword_typos(&code, &known));
+        found.sort_by_key(|problem| (problem.line, problem.character));
+        self.problems = found;
     }
 
     /// The welcome tab: VS Code's start page, rebranded.
