@@ -49,7 +49,7 @@ from `cargo xtask parity`.
 
 | Feature | Status |
 |---|---|
-| NativeActivity APK with zero JVM code | done (CI builds it) |
+| NativeActivity APK with zero JVM code | done (CI artifact: 4.8 MB, `android_main` exported, 1 KB stub dex) |
 | Same workbench (tabs, explorer, palette, search, terminal) | done |
 | Touch scrolling + soft keyboard | done (egui/winit) |
 | App-sandbox storage + SAF hook | partial |

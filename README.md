@@ -39,7 +39,10 @@ cd android && gradle assembleDebug
 
 The APK has no Java or Kotlin code: `android.app.NativeActivity` loads
 `libascode_android.so`, and the same `EditorApp` that runs on the desktop runs
-on the phone, including touch scrolling and the soft keyboard.
+on the phone, including touch scrolling and the soft keyboard. CI builds it on
+every push that touches the crates (`.github/workflows/android.yml`) and
+uploads `AsCode-debug-apk`; the artifact contains `lib/arm64-v8a` and
+`lib/x86_64` builds of the workbench and a 1 KB stub dex with no app code.
 
 ## The 96.2% rule
 

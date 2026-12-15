@@ -34,7 +34,7 @@ Feature parity is tracked in [parity.md](parity.md), not by either number.
 | M5 | Workspace | document store, file tree, glob, search, git status | done |
 | M6 | LSP | framing, lifecycle, diagnostics, completion/hover/rename calls | done (client) |
 | M7 | Workbench UI | tabs, explorer, editor, palette, status bar, terminal panel | done (desktop + Android) |
-| M8 | Android | NativeActivity, cargo-ndk build, APK CI, touch + soft keyboard | done (build unverified locally: no NDK in this container) |
+| M8 | Android | NativeActivity, cargo-ndk build, APK CI, touch + soft keyboard | done (APK built in CI; `android_main` exported, both ABIs packaged, no app dex) |
 | M9 | Language servers | process transport wiring per language, code actions, formatting | partial |
 | M10 | Extension host | sandboxed extension process + API bridge, marketplace-free install | manifest/activation done, process bridge pending |
 | M11 | Terminal parity | tabs, profiles, ANSI rendering, resize propagation | partial (PTY + panel) |
