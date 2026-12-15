@@ -377,14 +377,29 @@ pub mod android_ime {
     /// Height of the system bars below the window, in pixels.
     ///
     /// The tablet taskbar floats over a fullscreen window, so the workbench has
-    /// to leave that strip free or the status bar ends up underneath it. Read
-    /// once: the value cannot change without a configuration change.
+    /// to leave that strip free or the status bar ends up underneath it. Polled
+    /// instead of read once: the bars come and go when the system UI restarts
+    /// or the user switches navigation mode, and a stale zero leaves the status
+    /// bar underneath the taskbar.
     pub fn system_bar_bottom() -> u32 {
-        static BOTTOM: AtomicU32 = AtomicU32::new(u32::MAX);
-        let cached = BOTTOM.load(Ordering::Relaxed);
-        if cached != u32::MAX {
-            return cached;
+        static BOTTOM: AtomicU32 = AtomicU32::new(0);
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = match LAST.lock() {
+            Ok(last) => last,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        if last.is_none_or(|at| now.duration_since(at) > Duration::from_millis(500)) {
+            *last = Some(now);
+            let bottom = query_system_bar_bottom();
+            if BOTTOM.swap(bottom, Ordering::Relaxed) != bottom {
+                log::info!("system bar bottom inset: {bottom}px");
+            }
         }
+        BOTTOM.load(Ordering::Relaxed)
+    }
+
+    fn query_system_bar_bottom() -> u32 {
         let activity = ACTIVITY.load(Ordering::Relaxed);
         if activity.is_null() {
             return 0;
@@ -433,10 +448,7 @@ pub mod android_ime {
             let _ = env.exception_clear();
             return 0;
         }
-        let bottom = result.unwrap_or(0).max(0) as u32;
-        BOTTOM.store(bottom, Ordering::Relaxed);
-        log::info!("system bar bottom inset: {bottom}px");
-        bottom
+        result.unwrap_or(0).max(0) as u32
     }
 
     /// Fullscreen comes from the window theme, not from `setSystemUiVisibility`.
