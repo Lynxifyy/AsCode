@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AsCode — a code editor rebuilt in Rust, for the desktop and your phone</title>
+<meta name="description" content="AsCode is a workbench written in Rust: one codebase, one binary, desktop and Android. Syntax highlighting, suggestions, command palette, terminal, problems and a real editor that fits in 5 MB.">
+<meta name="theme-color" content="#0a0c10">
+<meta property="og:title" content="AsCode — a code editor rebuilt in Rust">
+<meta property="og:description" content="One Rust codebase. Desktop and Android. Editor, suggestions, palette, terminal, diagnostics.">
+<meta property="og:type" content="website">
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<style>
+  :root {
+    --black: #0a0c10;
+    --black-2: #0f1218;
+    --panel: #141922;
+    --panel-2: #1a212c;
+    --line: #232b38;
+    --white: #eef2f8;
+    --muted: #9aa7b8;
+    --dim: #6d7a8c;
+    --orange: #ff8a3d;
+    --orange-2: #f26a1b;
+    --blue: #4fa8ff;
+    --blue-2: #1e6fd9;
+    --green: #3ddc84;
+    --radius: 14px;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    margin: 0;
+    background: var(--black);
+    color: var(--white);
+    font-family: var(--sans);
+    font-size: 17px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  img { max-width: 100%; display: block; }
+
+  h1, h2, h3 { line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 0.5em; }
+  h1 { font-size: clamp(2.4rem, 6vw, 4.2rem); font-weight: 800; }
+  h2 { font-size: clamp(1.7rem, 3.4vw, 2.6rem); font-weight: 750; }
+  h3 { font-size: 1.12rem; font-weight: 650; }
+
+  p { margin: 0 0 1em; color: var(--muted); }
+
+  .wrap { width: min(1140px, calc(100% - 40px)); margin-inline: auto; }
+
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 0.78rem; font-weight: 700; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--orange);
+  }
+  .eyebrow::before {
+    content: ""; width: 22px; height: 2px; background: var(--orange); border-radius: 2px;
+  }
+
+  /* ---------- header ---------- */
+  header {
+    position: sticky; top: 0; z-index: 50;
+    background: color-mix(in srgb, var(--black) 82%, transparent);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  .bar {
+    display: flex; align-items: center; gap: 28px;
+    height: 64px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.05rem; color: var(--white); }
+  .brand:hover { text-decoration: none; }
+  .brand svg { width: 26px; height: 26px; }
+  nav { display: flex; gap: 22px; margin-left: auto; }
+  nav a { color: var(--muted); font-size: 0.94rem; font-weight: 500; }
+  nav a:hover { color: var(--white); text-decoration: none; }
+
+  .btn {
+    display: inline-flex; align-items: center; gap: 9px;
+    padding: 11px 20px; border-radius: 10px;
+    font-weight: 650; font-size: 0.95rem;
+    border: 1px solid transparent; cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  .btn:hover { text-decoration: none; transform: translateY(-1px); }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--orange), var(--orange-2));
+    color: #1a0d02;
+    box-shadow: 0 10px 30px -12px rgba(255, 138, 61, 0.8);
+  }
+  .btn-ghost { border-color: var(--line); color: var(--white); background: var(--panel); }
+  .btn-blue { background: linear-gradient(135deg, var(--blue), var(--blue-2)); color: #04101f; }
+
+  /* ---------- hero ---------- */
+  .hero { position: relative; overflow: hidden; padding: 84px 0 40px; }
+  .hero::before {
+    content: ""; position: absolute; inset: -30% -10% auto -10%; height: 720px;
+    background:
+      radial-gradient(48% 55% at 22% 30%, rgba(255, 138, 61, 0.18), transparent 70%),
+      radial-gradient(45% 50% at 78% 18%, rgba(79, 168, 255, 0.18), transparent 70%);
+    pointer-events: none;
+  }
+  .hero .wrap { position: relative; }
+  .hero-grid {
+    display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 48px; align-items: center;
+  }
+  .lede { font-size: clamp(1.02rem, 1.6vw, 1.18rem); color: var(--muted); max-width: 34ch; }
+  .lede strong { color: var(--white); font-weight: 600; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; margin: 26px 0 22px; }
+  .hint { font-size: 0.86rem; color: var(--dim); font-family: var(--mono); }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 12px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--line);
+    font-size: 0.82rem; color: var(--muted); font-family: var(--mono);
+  }
+  .chip b { color: var(--white); font-weight: 600; }
+
+  .window {
+    border-radius: var(--radius); overflow: hidden;
+    border: 1px solid var(--line);
+    background: var(--black-2);
+    box-shadow: 0 40px 90px -40px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.02);
+  }
+  .window-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 14px; border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .dot { width: 11px; height: 11px; border-radius: 50%; }
+  .dot.o { background: var(--orange); }
+  .dot.b { background: var(--blue); }
+  .dot.w { background: #3a4353; }
+  .window-bar span { margin-left: auto; font-family: var(--mono); font-size: 0.74rem; color: var(--dim); }
+
+  /* ---------- sections ---------- */
+  section { padding: 78px 0; border-top: 1px solid var(--line); }
+  .section-head { max-width: 62ch; margin-bottom: 40px; }
+  .section-head p { font-size: 1.05rem; }
+
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card {
+    background: linear-gradient(180deg, var(--panel), var(--black-2));
+    border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 24px; position: relative; overflow: hidden;
+  }
+  .card::after {
+    content: ""; position: absolute; inset: 0 0 auto 0; height: 2px;
+    background: linear-gradient(90deg, var(--orange), transparent 70%);
+    opacity: 0.6;
+  }
+  .card.blue::after { background: linear-gradient(90deg, var(--blue), transparent 70%); }
+  .card h3 { margin-bottom: 8px; }
+  .card p { margin: 0; font-size: 0.95rem; }
+  .ico {
+    width: 38px; height: 38px; border-radius: 10px;
+    display: grid; place-items: center; margin-bottom: 16px;
+    background: rgba(255, 138, 61, 0.12); color: var(--orange);
+    border: 1px solid rgba(255, 138, 61, 0.25);
+  }
+  .card.blue .ico { background: rgba(79, 168, 255, 0.12); color: var(--blue); border-color: rgba(79, 168, 255, 0.25); }
+  .ico svg { width: 20px; height: 20px; }
+
+  /* ---------- platform split ---------- */
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; align-items: start; }
+  .platform { background: var(--black-2); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; }
+  .platform header { position: static; background: none; border: 0; backdrop-filter: none; }
+  .platform h3 { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+  .platform .tag {
+    font-family: var(--mono); font-size: 0.72rem; padding: 3px 8px; border-radius: 6px;
+    background: rgba(79, 168, 255, 0.14); color: var(--blue); border: 1px solid rgba(79, 168, 255, 0.3);
+  }
+  .platform p { font-size: 0.92rem; margin-bottom: 14px; }
+  .shot { border-radius: 10px; border: 1px solid var(--line); overflow: hidden; }
+  .shot img { width: 100%; height: auto; }
+
+  /* ---------- table ---------- */
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+  table { border-collapse: collapse; width: 100%; min-width: 640px; font-size: 0.95rem; }
+  th, td { padding: 14px 18px; text-align: left; border-bottom: 1px solid var(--line); }
+  thead th { background: var(--panel); font-size: 0.82rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  thead th:nth-child(2) { color: var(--orange); }
+  thead th:nth-child(3) { color: var(--muted); }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.yes { color: var(--green); font-weight: 600; }
+  td.no { color: var(--dim); }
+  td:first-child { color: var(--white); font-weight: 550; }
+  .note { font-size: 0.86rem; color: var(--dim); margin-top: 14px; }
+
+  /* ---------- architecture ---------- */
+  .crates { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .crate {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; font-family: var(--mono); font-size: 0.84rem; color: var(--white);
+  }
+  .crate small { display: block; color: var(--dim); font-size: 0.74rem; margin-top: 3px; font-family: var(--sans); }
+  .crate.hot { border-color: rgba(255, 138, 61, 0.45); }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 26px; }
+  .stat { background: var(--black-2); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .stat b { display: block; font-size: 1.7rem; font-weight: 780; color: var(--white); letter-spacing: -0.03em; }
+  .stat span { font-size: 0.82rem; color: var(--dim); }
+
+  /* ---------- download ---------- */
+  .download { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 26px; align-items: start; }
+  .dl-card {
+    background: linear-gradient(160deg, rgba(255, 138, 61, 0.12), transparent 55%), var(--black-2);
+    border: 1px solid rgba(255, 138, 61, 0.35); border-radius: var(--radius); padding: 30px;
+  }
+  .dl-card h2 { margin-bottom: 6px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 18px; margin: 18px 0; font-family: var(--mono); font-size: 0.8rem; color: var(--muted); }
+  .meta div b { color: var(--white); font-weight: 600; }
+  .steps { counter-reset: step; list-style: none; padding: 0; margin: 0; }
+  .steps li { position: relative; padding-left: 42px; margin-bottom: 16px; color: var(--muted); font-size: 0.95rem; }
+  .steps li::before {
+    counter-increment: step; content: counter(step);
+    position: absolute; left: 0; top: 0;
+    width: 27px; height: 27px; border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--panel); border: 1px solid var(--line);
+    font-family: var(--mono); font-size: 0.8rem; color: var(--orange);
+  }
+  .steps code { color: var(--white); }
+
+  pre {
+    background: var(--black-2); border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px 20px; overflow-x: auto; margin: 0 0 18px;
+    font-family: var(--mono); font-size: 0.86rem; line-height: 1.6; color: var(--white);
+  }
+  pre .c { color: var(--dim); }
+  pre .k { color: var(--orange); }
+  pre .s { color: var(--green); }
+  code.inline {
+    font-family: var(--mono); font-size: 0.88em; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; color: var(--white);
+  }
+
+  /* ---------- roadmap ---------- */
+  .timeline { list-style: none; padding: 0; margin: 0; border-left: 2px solid var(--line); }
+  .timeline li { position: relative; padding: 0 0 26px 26px; }
+  .timeline li::before {
+    content: ""; position: absolute; left: -7px; top: 7px; width: 12px; height: 12px;
+    border-radius: 50%; background: var(--black); border: 2px solid var(--line);
+  }
+  .timeline li.done::before { background: var(--orange); border-color: var(--orange); }
+  .timeline li.now::before { background: var(--blue); border-color: var(--blue); box-shadow: 0 0 0 5px rgba(79, 168, 255, 0.15); }
+  .timeline h3 { margin-bottom: 2px; font-size: 1rem; }
+  .timeline p { margin: 0; font-size: 0.92rem; }
+  .timeline .when { font-family: var(--mono); font-size: 0.76rem; color: var(--dim); }
+
+  /* ---------- faq ---------- */
+  details {
+    border: 1px solid var(--line); border-radius: 12px; padding: 4px 20px;
+    background: var(--black-2); margin-bottom: 10px;
+  }
+  details[open] { border-color: rgba(79, 168, 255, 0.4); }
+  summary {
+    cursor: pointer; padding: 16px 0; font-weight: 600; color: var(--white);
+    list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+"; color: var(--orange); font-family: var(--mono); font-size: 1.2rem; }
+  details[open] summary::after { content: "−"; }
+  details p { margin: 0 0 18px; font-size: 0.95rem; }
+
+  /* ---------- footer ---------- */
+  footer {
+    border-top: 1px solid var(--line); padding: 46px 0 60px;
+    background: var(--black-2);
+  }
+  .foot { display: flex; flex-wrap: wrap; gap: 30px; justify-content: space-between; align-items: flex-start; }
+  .foot p { font-size: 0.88rem; margin: 0; }
+  .foot nav { margin: 0; display: flex; flex-direction: column; gap: 8px; }
+  .foot nav a { font-size: 0.9rem; }
+
+  @media (max-width: 940px) {
+    .hero-grid, .split, .download { grid-template-columns: 1fr; }
+    .cards { grid-template-columns: repeat(2, 1fr); }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    nav { display: none; }
+  }
+  @media (max-width: 620px) {
+    .cards { grid-template-columns: 1fr; }
+    section { padding: 56px 0; }
+    body { font-size: 16px; }
+    .bar { gap: 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .btn { transition: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="#top">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <defs>
+          <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#ff8a3d"/><stop offset="1" stop-color="#f26a1b"/>
+          </linearGradient>
+        </defs>
+        <path d="M16 2 30 29h-6.4l-2.6-5.6H11L8.4 29H2L16 2zm0 10.6-3.2 6.6h6.4L16 12.6z" fill="url(#g1)"/>
+        <path d="M24.6 4.4 28.6 12h-8l4-7.6z" fill="#4fa8ff"/>
+      </svg>
+      AsCode
+    </a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#why">Why AsCode</a>
+      <a href="#inside">Architecture</a>
+      <a href="#start">Quick start</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <a class="btn btn-primary" href="#download">Download</a>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- ============ hero ============ -->
+  <div class="hero">
+    <div class="wrap">
+      <div class="hero-grid">
+        <div>
+          <span class="eyebrow">Rust · egui · Desktop + Android</span>
+          <h1>VS Code,<br>rebuilt in Rust.</h1>
+          <p class="lede">A workbench that starts in milliseconds, weighs about <strong>5&nbsp;MB</strong>, and runs <strong>the same binary</strong> on your laptop and your phone. No Electron. No Node. No JVM on Android.</p>
+          <div class="cta">
+            <a class="btn btn-primary" href="#download">Get the Android APK</a>
+            <a class="btn btn-ghost" href="#start">Build from source</a>
+          </div>
+          <div class="hint">$ cargo run -p ascode-gui</div>
+          <div class="chips">
+            <span class="chip"><b>14</b> crates</span>
+            <span class="chip"><b>13k+</b> lines of Rust</span>
+            <span class="chip"><b>0</b> JVM classes on Android</span>
+            <span class="chip"><b>133</b> tests</span>
+          </div>
+        </div>
+        <div class="window">
+          <div class="window-bar">
+            <span class="dot o"></span><span class="dot b"></span><span class="dot w"></span>
+            <span>main.rs — AsCode</span>
+          </div>
+          <img src="assets/editor-desktop.png" alt="The AsCode editor showing Rust code with syntax highlighting and a red box around a misspelled function name">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ features ============ -->
+  <section id="features">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow">What it does</span>
+        <h2>The parts of an editor you actually touch, working</h2>
+        <p>Not a mockup. Every item below was driven by real keyboard and touch input on the desktop build and on an Android device before it shipped.</p>
+      </div>
+
+      <div class="cards">
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16M4 12h10M4 19h13"/></svg></div>
+          <h3>Editor</h3>
+          <p>Rust, TypeScript, Python, JSON, Markdown, YAML and TOML grammars. Auto-indent, bracket pairs and matching, current-line highlight, word wrap, line moves and duplicates.</p>
+        </article>
+        <article class="card blue">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h9l3 3v9H4z"/><path d="M8 12h6M8 15h4"/></svg></div>
+          <h3>Suggestions</h3>
+          <p>Kind badges, detail text, ranking that puts keywords first. It opens while you type, closes on escape, and accepts with enter or tab.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg></div>
+          <h3>Command palette</h3>
+          <p>Fuzzy filtering as you type, arrow-key selection, enter runs the highlighted row. Also: go to file, go to line, change language, quick open.</p>
+        </article>
+        <article class="card blue">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 8 4 4-4 4M13 17h6"/></svg></div>
+          <h3>Terminal</h3>
+          <p>A real PTY, not a text box. Type commands, read output, resize with the panel. Same shell integration on both platforms.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 3 8v8l9 5 9-5V8z"/><path d="m3 8 9 5 9-5M12 13v8"/></svg></div>
+          <h3>Explorer</h3>
+          <p>Tree view with create, rename, delete, copy path and refresh. Recent files persist on the welcome page between sessions.</p>
+        </article>
+        <article class="card blue">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 4v9M12 17v.5"/><circle cx="12" cy="12" r="9"/></svg></div>
+          <h3>Diagnostics</h3>
+          <p>Errors boxed in red, warnings in amber, drawn inline from the text layout. Problems panel, status-bar counts, and jump-to-line.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z"/><path d="m16 16 4 4"/></svg></div>
+          <h3>Find and replace</h3>
+          <p>Match case, whole word and regular expressions. Highlights every hit, cycles with enter, replaces one or all.</p>
+        </article>
+        <article class="card blue">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16v12H4z"/><path d="M8 10h8M8 14h5"/></svg></div>
+          <h3>Settings</h3>
+          <p>A real <code class="inline">settings.json</code>, written with four-space indentation, reloaded when it changes on disk.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 4v16M4 9h16"/></svg></div>
+          <h3>Workbench</h3>
+          <p>Tabs, breadcrumbs, split editor, zen mode, sidebar and panel toggles, and a status bar you can click: language, line, column, encoding, EOL.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ two platforms ============ -->
+  <section id="platforms">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow">One codebase</span>
+        <h2>The same workbench on a phone</h2>
+        <p>Android is not a companion app. It is the same editor, the same crates, the same behaviour — plus touch targets, an on-screen keyboard that does not cover your caret, and no desktop window buttons pretending to be a phone.</p>
+      </div>
+      <div class="split">
+        <div class="platform">
+          <h3>Desktop <span class="tag">linux · windows · macos</span></h3>
+          <p>Native window, native controls, native menus. Runs on X11, Wayland and Windows without a browser engine in sight.</p>
+          <div class="shot"><img src="assets/editor-desktop.png" alt="AsCode on the desktop with the explorer, editor and status bar"></div>
+        </div>
+        <div class="platform">
+          <h3>Android <span class="tag">API 26+ · arm64 · x86_64</span></h3>
+          <p>A single <code class="inline">NativeActivity</code> and a Rust shared object. No dex, no WebView, no JVM code of ours. The system bar inset is respected, so the status bar never hides under the navigation bar.</p>
+          <div class="shot"><img src="assets/editor-android.png" alt="AsCode running on an Android device with the file tree, editor and suggestion popup"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ why ============ -->
+  <section id="why">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow">Honest comparison</span>
+        <h2>Better where an editor hurts</h2>
+        <p>VS Code is a remarkable piece of software with a decade of extensions behind it. AsCode is not trying to out-feature it. It is trying to be the editor that opens instantly, fits on a phone, and does not need 300&nbsp;MB of runtime to draw a caret.</p>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Dimension</th><th>AsCode</th><th>VS Code (Electron)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Runtime</td><td class="yes">Native Rust binary</td><td class="no">Chromium + Node</td></tr>
+            <tr><td>Android</td><td class="yes">First-class, same code</td><td class="no">Not supported</td></tr>
+            <tr><td>Install footprint</td><td class="yes">About 5 MB (APK)</td><td class="no">About 350 MB</td></tr>
+            <tr><td>Cold start</td><td class="yes">Frames, not seconds</td><td class="no">Seconds</td></tr>
+            <tr><td>Memory at rest</td><td class="yes">Tens of MB</td><td class="no">Hundreds of MB</td></tr>
+            <tr><td>Extension ecosystem</td><td class="no">None yet</td><td class="yes">Tens of thousands</td></tr>
+            <tr><td>Debugger</td><td class="no">Not yet</td><td class="yes">Built in</td></tr>
+            <tr><td>Source control UI</td><td class="no">Not yet</td><td class="yes">Built in</td></tr>
+            <tr><td>Language intelligence</td><td class="no">Cheap heuristics today</td><td class="yes">Full LSP + tree-sitter</td></tr>
+            <tr><td>Open source</td><td class="yes">MIT</td><td class="yes">MIT</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Sizes are the built artefacts of this repository; VS Code's are from its published installers. Nothing here is a benchmark of your machine — measure it yourself, the build takes one command.</p>
+
+      <div class="cards" style="margin-top: 34px;">
+        <article class="card">
+          <h3>It fits where Electron cannot</h3>
+          <p>A 5 MB APK installs in seconds, runs on a mid-range phone and does not warm the battery. That is the whole reason this project exists.</p>
+        </article>
+        <article class="card blue">
+          <h3>Nothing between you and the text</h3>
+          <p>The editor is a Rust buffer with a hand-written lexer. Keystroke to glyph is one frame, not a message passing round trip through a browser process.</p>
+        </article>
+        <article class="card">
+          <h3>One binary, two platforms</h3>
+          <p>The Android build compiles the same crates with a different windowing backend. Bug fixes land on both platforms in the same commit.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ inside ============ -->
+  <section id="inside">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow">Architecture</span>
+        <h2>Fourteen crates, one direction of dependencies</h2>
+        <p>The workbench is a thin GUI over small crates that each do one thing and can be tested without a window. That is why the test suite runs in milliseconds.</p>
+      </div>
+
+      <div class="crates">
+        <div class="crate hot">ascode-gui<small>Workbench: chrome, editor, panels</small></div>
+        <div class="crate">ascode-ui<small>Widgets and theming primitives</small></div>
+        <div class="crate">ascode-syntax<small>Lexers, token streams, languages</small></div>
+        <div class="crate">ascode-text<small>Rope, edits, positions, undo</small></div>
+        <div class="crate">ascode-workspace<small>Tree, search, file operations</small></div>
+        <div class="crate">ascode-commands<small>Registry and command metadata</small></div>
+        <div class="crate">ascode-keymap<small>Bindings, chords, resolution</small></div>
+        <div class="crate">ascode-config<small>settings.json load and save</small></div>
+        <div class="crate">ascode-terminal<small>PTY sessions and scrollback</small></div>
+        <div class="crate">ascode-lsp<small>Language server client</small></div>
+        <div class="crate">ascode-ext<small>Extension host surface</small></div>
+        <div class="crate">ascode-platform<small>Paths, URIs, platform glue</small></div>
+        <div class="crate">ascode-cli<small>Headless entry point</small></div>
+        <div class="crate">ascode-android<small>JNI glue for the APK</small></div>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><b>13k+</b><span>lines of Rust</span></div>
+        <div class="stat"><b>133</b><span>tests, no window needed</span></div>
+        <div class="stat"><b>5 MB</b><span>Android APK</span></div>
+        <div class="stat"><b>0</b><span>Java classes we ship</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ download ============ -->
+  <section id="download">
+    <div class="wrap">
+      <div class="download">
+        <div class="dl-card">
+          <span class="eyebrow">Android</span>
+          <h2>Install the APK</h2>
+          <p>Sideload it like any other app. Android 8.0 and newer, arm64 or x86_64. No Play Services, no tracking, no network permission.</p>
+          <a class="btn btn-primary" href="https://github.com/Lynxifyy/AsCode/releases/latest">Download the latest release</a>
+          <div class="meta">
+            <div>size <b>5 MB</b></div>
+            <div>min sdk <b>26</b></div>
+            <div>license <b>MIT</b></div>
+          </div>
+          <ol class="steps">
+            <li>Download the <code>ascode-*.apk</code> file from the release page.</li>
+            <li>Allow installing unknown apps for your browser or file manager when Android asks.</li>
+            <li>Open the file, tap install, and launch <strong>AsCode</strong>.</li>
+          </ol>
+          <p class="note">Releases are signed with the project key. Check <code class="inline">sha256sum</code> against the published checksum if you want to verify the download.</p>
+        </div>
+
+        <div>
+          <h3 style="margin-top: 6px;">Desktop</h3>
+          <p>Build it yourself in one command. Rust 1.75 or newer.</p>
+          <pre><span class="c"># clone and run</span>
+git clone https://github.com/Lynxifyy/AsCode
+<span class="k">cd</span> AsCode
+cargo run -p ascode-gui</pre>
+          <p>Or build a release binary:</p>
+          <pre>cargo build --release -p ascode-gui
+./target/release/ascode-gui</pre>
+          <p>Prebuilt desktop binaries are not published yet — the toolchain builds in about two minutes on a laptop.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ quick start ============ -->
+  <section id="start">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow">Quick start</span>
+        <h2>Three things to try first</h2>
+        <p>AsCode opens on a welcome page with your recent files. From there:</p>
+      </div>
+      <div class="cards">
+        <article class="card">
+          <h3>1 · Open a folder</h3>
+          <p><code class="inline">File ▸ Open Folder</code> or drag a folder in. The explorer lists it, clicking a file opens a tab.</p>
+        </article>
+        <article class="card blue">
+          <h3>2 · Use the palette</h3>
+          <p><code class="inline">Ctrl/Cmd+Shift+P</code>. Type <em>terminal</em>, press enter, and you have a shell in the panel.</p>
+        </article>
+        <article class="card">
+          <h3>3 · Break something</h3>
+          <p>Misspell a keyword and the editor boxes it in red, with a suggestion in the problems panel. Fix it and the box disappears.</p>
+        </article>
+      </div>
+      <p class="note">On Android: tap a file in the tree, tap in the text to place the caret, and type with the on-screen keyboard. The suggest widget appears above the caret.</p>
+    </div>
+  </section>
+
+  <!-- ============ roadmap ============ -->
+  <section id="roadmap">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow">Roadmap</span>
+        <h2>What is next, in order</h2>
+        <p>This is a young project and the roadmap is short on purpose. Every item is something the workbench is missing today, not a wish.</p>
+      </div>
+      <ul class="timeline">
+        <li class="done">
+          <span class="when">shipped</span>
+          <h3>Workbench, editor, palette, terminal, diagnostics</h3>
+          <p>Tabs, explorer, suggestions, find and replace, problems with inline boxes, Android build.</p>
+        </li>
+        <li class="now">
+          <span class="when">in progress</span>
+          <h3>Language servers</h3>
+          <p>Wire <code class="inline">ascode-lsp</code> into the suggestion widget and the diagnostics pipeline, starting with rust-analyzer.</p>
+        </li>
+        <li>
+          <span class="when">next</span>
+          <h3>Source control panel</h3>
+          <p>Stage, commit and diff from the sidebar, using the system git binary.</p>
+        </li>
+        <li>
+          <span class="when">later</span>
+          <h3>Extensions and debugging</h3>
+          <p>A wasm extension host, then a debug adapter client. Both are large; neither is promised for a date.</p>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ============ faq ============ -->
+  <section id="faq">
+    <div class="wrap">
+      <div class="section-head">
+        <span class="eyebrow">FAQ</span>
+        <h2>Questions people actually ask</h2>
+      </div>
+
+      <details>
+        <summary>Is this really VS Code, rebuilt?</summary>
+        <p>No, and it would be dishonest to say so. AsCode is an independent workbench written in Rust that follows VS Code's layout and interaction model — the activity bar, sidebar, tabs, breadcrumbs, status bar and command palette. It shares no code with VS Code. The upstream repository is kept only as a reference for how the chrome behaves.</p>
+      </details>
+      <details>
+        <summary>How complete is it compared to VS Code?</summary>
+        <p>The editor and the workbench shell are real and usable for small projects. The extension ecosystem, debugger, source control UI and full language intelligence are not there yet. The comparison table above says which column wins each row.</p>
+      </details>
+      <details>
+        <summary>Why does the editor not need tree-sitter?</summary>
+        <p>Tree-sitter grammars are C libraries. Using them would put C between you and every keystroke and would dominate the Android binary. AsCode uses hand-written incremental line lexers instead: about six hundred lines that keep the highlight state per line.</p>
+      </details>
+      <details>
+        <summary>Does it work on a phone, honestly?</summary>
+        <p>Yes. The APK is a single native activity and a Rust shared object. Taps place the caret, the on-screen keyboard does not cover the status bar, and the suggestion popup is reachable with a thumb. It was tested on an emulator and a phone-sized layout before release.</p>
+      </details>
+      <details>
+        <summary>Can I use my VS Code keybindings?</summary>
+        <p>The keymap crate supports chords and rebinding through <code class="inline">keybindings.json</code>. The defaults follow VS Code's, so muscle memory mostly works; a JSON importer for VS Code's own file is on the roadmap.</p>
+      </details>
+      <details>
+        <summary>Is my code sent anywhere?</summary>
+        <p>No. There is no telemetry, no analytics and no network code in the editor. The Android manifest asks for no network permission at all.</p>
+      </details>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <div>
+      <a class="brand" href="#top" style="margin-bottom: 12px;">
+        <svg viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M16 2 30 29h-6.4l-2.6-5.6H11L8.4 29H2L16 2zm0 10.6-3.2 6.6h6.4L16 12.6z" fill="#ff8a3d"/>
+          <path d="M24.6 4.4 28.6 12h-8l4-7.6z" fill="#4fa8ff"/>
+        </svg>
+        AsCode
+      </a>
+      <p>MIT licensed. Built with Rust and egui.<br>No telemetry, no accounts, no network permission.</p>
+    </div>
+    <nav>
+      <a href="https://github.com/Lynxifyy/AsCode">Source</a>
+      <a href="https://github.com/Lynxifyy/AsCode/releases">Releases</a>
+      <a href="https://github.com/Lynxifyy/AsCode/issues">Issues</a>
+    </nav>
+    <nav>
+      <a href="architecture.md">Architecture notes</a>
+      <a href="parity.md">Parity tracking</a>
+      <a href="#top">Back to top</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>

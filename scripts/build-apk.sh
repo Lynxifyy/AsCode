@@ -25,6 +25,8 @@ export ANDROID_NDK_HOME
 [ -n "$ANDROID_NDK_HOME" ] || { echo "no NDK under $ANDROID_HOME/ndk" >&2; exit 1; }
 
 mkdir -p "$OUT"
+# Stale ABIs from an earlier run would otherwise be packaged too.
+rm -rf "$OUT/jniLibs"
 echo "==> cargo ndk ($ABIS)"
 targets=()
 for abi in $ABIS; do targets+=(-t "$abi"); done
