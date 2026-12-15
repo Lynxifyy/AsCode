@@ -75,6 +75,21 @@ Two Android details the workbench handles itself, because winit reports neither:
   reserved as a bottom panel, keeping the status bar and editor above the
   keyboard.
 
+### When it does not start
+
+The workbench logs under the `AsCode` tag and, if it panics, writes
+`files/crash.log` in the app's data directory and shows that report on screen
+instead of a black window:
+
+```bash
+adb logcat -d -s AsCode:V AndroidRuntime:E DEBUG:V | tail -50
+adb shell run-as dev.ascode cat files/crash.log
+```
+
+Startup logs the GPU (`gl vendor=… renderer=… version=…`), the workspace path and
+whether the system bars were hidden, which is usually enough to tell a driver
+problem from a workbench one.
+
 ## Provenance
 
 The upstream VS Code tree is not vendored into git. `cargo xtask parity` expects

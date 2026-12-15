@@ -204,6 +204,67 @@ fn parse_color(hex: &str) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
+/// Android bug reports need the GPU and API level: the workbench renders
+/// through the device driver, and that is where a black window comes from.
+#[cfg(target_os = "android")]
+fn log_gl_info(cc: &eframe::CreationContext<'_>) {
+    use eframe::glow::HasContext as _;
+    if let Some(gl) = cc.gl.as_ref() {
+        unsafe {
+            let vendor = gl.get_parameter_string(eframe::glow::VENDOR);
+            let renderer = gl.get_parameter_string(eframe::glow::RENDERER);
+            let version = gl.get_parameter_string(eframe::glow::VERSION);
+            log::info!("gl vendor={vendor} renderer={renderer} version={version}");
+        }
+    } else {
+        log::warn!("no GL context in the creation context");
+    }
+}
+
+/// Shown instead of a black window when the workbench fails to start, so a
+/// crash report can be read off the screen.
+#[cfg(target_os = "android")]
+pub struct StartupFailure {
+    report: String,
+}
+
+#[cfg(target_os = "android")]
+impl StartupFailure {
+    pub fn new() -> Self {
+        let report = std::env::var("ASCODE_DATA_DIR")
+            .ok()
+            .map(|dir| std::path::Path::new(&dir).join("crash.log"))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_else(|| "The workbench failed to start.\nSee logcat tag AsCode.".into());
+        Self { report }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl eframe::App for StartupFailure {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("AsCode could not start");
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&self.report).monospace().size(13.0))
+                        .selectable(true),
+                );
+            });
+        });
+    }
+}
+
+/// Builds the workbench, or a readable error screen if construction panics.
+#[cfg(target_os = "android")]
+pub fn startup_app(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| EditorApp::new(cc))) {
+        Ok(app) => Box::new(app),
+        Err(_) => Box::new(StartupFailure::new()),
+    }
+}
+
 /// Soft-keyboard height in pixels.
 ///
 /// The window keeps its full size while the keyboard is up (`adjustNothing`),
@@ -219,6 +280,7 @@ pub mod android_ime {
     static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static IME_PX: AtomicU32 = AtomicU32::new(0);
     static LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
+    static FAILURES: AtomicU32 = AtomicU32::new(0);
 
     pub fn set_activity(pointer: *mut c_void) {
         ACTIVITY.store(pointer, Ordering::Relaxed);
@@ -233,7 +295,9 @@ pub mod android_ime {
         else {
             return 0;
         };
-        let Ok(mut env) = vm.attach_current_thread() else {
+        // Detaching the main thread breaks every JNI call the activity makes
+        // afterwards, so stay attached.
+        let Ok(mut env) = vm.attach_current_thread_permanently() else {
             return 0;
         };
         let activity = unsafe { jni::objects::JObject::from_raw(activity.cast()) };
@@ -268,6 +332,38 @@ pub mod android_ime {
                 .l()?;
             env.get_field(&bars, "bottom", "I")?.i()
         })();
+        let result = match result {
+            Ok(height) => Ok(height),
+            Err(error) => {
+                // Android 10 and older have no WindowInsets.Type. The system
+                // window inset covers the keyboard once the bars are hidden.
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                log::debug!("IME inset query failed ({error}), using the legacy inset");
+                (|| -> jni::errors::Result<i32> {
+                    let window = env
+                        .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
+                        .l()?;
+                    let decor = env
+                        .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+                        .l()?;
+                    let insets = env
+                        .call_method(
+                            &decor,
+                            "getRootWindowInsets",
+                            "()Landroid/view/WindowInsets;",
+                            &[],
+                        )?
+                        .l()?;
+                    if insets.is_null() {
+                        return Ok(0);
+                    }
+                    env.call_method(&insets, "getSystemWindowInsetBottom", "()I", &[])?
+                        .i()
+                })()
+            }
+        };
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
             return 0;
@@ -275,7 +371,115 @@ pub mod android_ime {
         result.unwrap_or(0).max(0) as u32
     }
 
+    static IMMERSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Hide the taskbar and navigation bar so they stop covering the status
+    /// bar. Runs once, from the first frame, when the window is attached.
+    pub fn ensure_immersive() {
+        if IMMERSIVE.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let activity = ACTIVITY.load(Ordering::Relaxed);
+        if activity.is_null() {
+            IMMERSIVE.store(false, Ordering::Relaxed);
+            return;
+        }
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) })
+        else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread_permanently() else {
+            return;
+        };
+        let activity = unsafe { jni::objects::JObject::from_raw(activity.cast()) };
+        let modern = (|| -> jni::errors::Result<()> {
+            let window = env
+                .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
+                .l()?;
+            let decor = env
+                .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+                .l()?;
+            let controller = env
+                .call_method(
+                    &decor,
+                    "getWindowInsetsController",
+                    "()Landroid/view/WindowInsetsController;",
+                    &[],
+                )?
+                .l()?;
+            let bars = env
+                .call_static_method("android/view/WindowInsets$Type", "systemBars", "()I", &[])?
+                .i()?;
+            env.call_method(
+                &controller,
+                "hide",
+                "(I)V",
+                &[jni::objects::JValue::Int(bars)],
+            )?;
+            let swipe = env
+                .get_static_field(
+                    "android/view/WindowInsetsController",
+                    "BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE",
+                    "I",
+                )?
+                .i()?;
+            env.call_method(
+                &controller,
+                "setSystemBarsBehavior",
+                "(I)V",
+                &[jni::objects::JValue::Int(swipe)],
+            )?;
+            Ok(())
+        })();
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        if modern.is_ok() {
+            log::info!("system bars hidden");
+            return;
+        }
+        // Android 10 and older only have the systemUiVisibility flags.
+        let legacy = (|| -> jni::errors::Result<()> {
+            let window = env
+                .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
+                .l()?;
+            let decor = env
+                .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+                .l()?;
+            const FLAG_FULLSCREEN: i32 = 1024;
+            env.call_method(
+                &window,
+                "setFlags",
+                "(II)V",
+                &[
+                    jni::objects::JValue::Int(FLAG_FULLSCREEN),
+                    jni::objects::JValue::Int(FLAG_FULLSCREEN),
+                ],
+            )?;
+            let flags = 0x2 | 0x4 | 0x100 | 0x200 | 0x400 | 0x1000;
+            env.call_method(
+                &decor,
+                "setSystemUiVisibility",
+                "(I)V",
+                &[jni::objects::JValue::Int(flags)],
+            )?;
+            Ok(())
+        })();
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        match legacy {
+            Ok(()) => log::info!("system bars hidden with the legacy flags"),
+            Err(error) => log::warn!("immersive mode unavailable: {error}"),
+        }
+    }
+
     pub fn ime_height_px() -> u32 {
+        // A device that rejects the inset query should not be asked again on
+        // every frame.
+        if FAILURES.load(Ordering::Relaxed) >= 5 {
+            return 0;
+        }
         let mut last = match LAST_POLL.lock() {
             Ok(last) => last,
             Err(poisoned) => poisoned.into_inner(),
@@ -284,7 +488,13 @@ pub mod android_ime {
         let due = last.is_none_or(|at| now.duration_since(at) > Duration::from_millis(120));
         if due {
             *last = Some(now);
-            IME_PX.store(query(), Ordering::Relaxed);
+            let height = query();
+            IME_PX.store(height, Ordering::Relaxed);
+            if height == 0 {
+                FAILURES.fetch_add(1, Ordering::Relaxed);
+            } else {
+                FAILURES.store(0, Ordering::Relaxed);
+            }
         }
         IME_PX.load(Ordering::Relaxed)
     }
@@ -321,6 +531,8 @@ pub struct EditorApp {
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(target_os = "android")]
+        log_gl_info(cc);
         let root = default_root();
         Self::new_with_root(cc, root)
     }
@@ -1238,10 +1450,12 @@ impl eframe::App for EditorApp {
         }
         #[cfg(target_os = "android")]
         {
-            let ime = android_ime::ime_height_px();
-            if ime > 0 {
+            android_ime::ensure_immersive();
+            let ime = android_ime::ime_height_px() as f32 / ctx.pixels_per_point();
+            let limit = ctx.content_rect().height() * 0.6;
+            if ime > 0.0 {
                 egui::TopBottomPanel::bottom("soft-keyboard")
-                    .exact_height(ime as f32 / ctx.pixels_per_point())
+                    .exact_height(ime.min(limit))
                     .frame(egui::Frame::NONE)
                     .show(ctx, |_| {});
             }
