@@ -439,8 +439,8 @@ impl Language for SyntaxLanguage {
             }
 
             if let Some((open, close)) = self.spec.block_comment {
-                if rest.starts_with(open) {
-                    match rest[open.len()..].find(close) {
+                if let Some(after_open) = rest.strip_prefix(open) {
+                    match after_open.find(close) {
                         Some(pos) => {
                             let stop = i + open.len() + pos + close.len();
                             tokens.push(Token::new(TokenKind::Comment, &line[i..stop], i));
@@ -514,10 +514,9 @@ impl Language for SyntaxLanguage {
                 i += 1;
                 while i < bytes.len() {
                     let ch = bytes[i] as char;
-                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-                        i += 1;
-                    } else if (ch == '+' || ch == '-') && matches!(bytes[i - 1] as char, 'e' | 'E')
-                    {
+                    let exponent_sign =
+                        (ch == '+' || ch == '-') && matches!(bytes[i - 1] as char, 'e' | 'E');
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || exponent_sign {
                         i += 1;
                     } else {
                         break;

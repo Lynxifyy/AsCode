@@ -211,7 +211,11 @@ fn snippets(language: &str) -> &'static [(&'static str, &'static str, &'static s
     match language {
         "rust" => &[
             ("fn", "fn — function", "fn name() {\n    $0\n}"),
-            ("test", "test — unit test", "#[test]\nfn name() {\n    $0\n}"),
+            (
+                "test",
+                "test — unit test",
+                "#[test]\nfn name() {\n    $0\n}",
+            ),
             ("for", "for — loop", "for item in items {\n    $0\n}"),
             ("while", "while — loop", "while condition {\n    $0\n}"),
             ("if", "if — condition", "if condition {\n    $0\n}"),
@@ -226,13 +230,29 @@ fn snippets(language: &str) -> &'static [(&'static str, &'static str, &'static s
             ("vec", "vec! — macro", "vec![$0]"),
         ],
         "typescript" | "javascript" => &[
-            ("function", "function — block", "function name() {\n    $0\n}"),
+            (
+                "function",
+                "function — block",
+                "function name() {\n    $0\n}",
+            ),
             ("const", "const — binding", "const name = $0;"),
             ("let", "let — binding", "let name = $0;"),
-            ("arrow", "arrow — function", "const name = () => {\n    $0\n};"),
+            (
+                "arrow",
+                "arrow — function",
+                "const name = () => {\n    $0\n};",
+            ),
             ("if", "if — condition", "if (condition) {\n    $0\n}"),
-            ("for", "for — loop", "for (const item of items) {\n    $0\n}"),
-            ("import", "import — module", "import { $0 } from \"module\";"),
+            (
+                "for",
+                "for — loop",
+                "for (const item of items) {\n    $0\n}",
+            ),
+            (
+                "import",
+                "import — module",
+                "import { $0 } from \"module\";",
+            ),
             ("log", "console.log", "console.log($0);"),
         ],
         "python" => &[
@@ -242,7 +262,11 @@ fn snippets(language: &str) -> &'static [(&'static str, &'static str, &'static s
             ("for", "for — loop", "for item in items:\n    $0"),
             ("while", "while — loop", "while condition:\n    $0"),
             ("print", "print — call", "print($0)"),
-            ("try", "try — block", "try:\n    $0\nexcept Exception as error:\n    raise"),
+            (
+                "try",
+                "try — block",
+                "try:\n    $0\nexcept Exception as error:\n    raise",
+            ),
         ],
         "shell" => &[
             ("if", "if — block", "if [ condition ]; then\n    $0\nfi"),
@@ -317,7 +341,12 @@ fn declarations(text: &str) -> Vec<Item> {
             .take_while(|c| is_word_char(*c) || *c == ':')
             .collect();
         let name = name.trim_end_matches(':').to_string();
-        if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+        if name.is_empty()
+            || !name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+        {
             continue;
         }
         if seen.contains(&name) {
@@ -339,7 +368,10 @@ fn words(text: &str, limit: usize) -> Vec<Item> {
             continue;
         }
         if current.len() >= 2
-            && current.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            && current
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
             && !counts.iter().any(|(w, _)| *w == current)
         {
             counts.push((std::mem::take(&mut current), 1));
@@ -374,7 +406,11 @@ pub fn suggest(
         items.push(Item::new(ty, Kind::Type));
     }
     for (trigger, label, body) in snippets(language) {
-        items.push(Item::new(label, Kind::Snippet).with_insert(body).with_detail(*trigger));
+        items.push(
+            Item::new(label, Kind::Snippet)
+                .with_insert(body)
+                .with_detail(trigger),
+        );
     }
     items.extend(declarations(text));
     items.extend(words(text, 400));
@@ -383,7 +419,10 @@ pub fn suggest(
     // up as a plain identifier.
     let mut unique: Vec<Item> = Vec::with_capacity(items.len());
     for item in items {
-        match unique.iter_mut().find(|existing| existing.label == item.label) {
+        match unique
+            .iter_mut()
+            .find(|existing| existing.label == item.label)
+        {
             Some(existing) => {
                 if item.kind.weight() < existing.kind.weight() {
                     let keep_snippet = existing.kind == Kind::Snippet;
@@ -410,7 +449,7 @@ pub fn suggest(
             Some((score, item.kind.weight(), length, item))
         })
         .collect();
-    scored.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    scored.sort_by_key(|a| (a.0, a.1, a.2));
     scored
         .into_iter()
         .take(limit)
@@ -436,7 +475,14 @@ mod tests {
     use super::*;
 
     fn rust_suggest(text: &str, caret: usize) -> Vec<Item> {
-        suggest(text, caret, "rust", &["fn", "let", "match"], &["String", "Vec"], 50)
+        suggest(
+            text,
+            caret,
+            "rust",
+            &["fn", "let", "match"],
+            &["String", "Vec"],
+            50,
+        )
     }
 
     #[test]
@@ -451,22 +497,39 @@ mod tests {
     #[test]
     fn keywords_and_types_are_offered() {
         let items = rust_suggest("fn main() {\n    ma\n}", 21);
-        assert!(items.iter().any(|i| i.label == "match" && i.kind == Kind::Keyword));
-        assert!(items.iter().any(|i| i.label == "String" && i.kind == Kind::Type));
+        assert!(items
+            .iter()
+            .any(|i| i.label == "match" && i.kind == Kind::Keyword));
+        assert!(items
+            .iter()
+            .any(|i| i.label == "String" && i.kind == Kind::Type));
     }
 
     #[test]
     fn declarations_become_functions_and_types() {
         let text = "fn parse_line(input: &str) -> Line {}\nstruct Line {}\nlet count = 0;\n";
         let items = rust_suggest(text, text.chars().count());
-        assert!(items.iter().any(|i| i.label == "parse_line" && i.kind == Kind::Function));
-        assert!(items.iter().any(|i| i.label == "Line" && i.kind == Kind::Type));
-        assert!(items.iter().any(|i| i.label == "count" && i.kind == Kind::Variable));
+        assert!(items
+            .iter()
+            .any(|i| i.label == "parse_line" && i.kind == Kind::Function));
+        assert!(items
+            .iter()
+            .any(|i| i.label == "Line" && i.kind == Kind::Type));
+        assert!(items
+            .iter()
+            .any(|i| i.label == "count" && i.kind == Kind::Variable));
     }
 
     #[test]
     fn prefix_matches_rank_above_subsequences() {
-        let items = suggest("ma mo m_a_t_c_h", 2, "rust", &["match", "max", "m"], &[], 10);
+        let items = suggest(
+            "ma mo m_a_t_c_h",
+            2,
+            "rust",
+            &["match", "max", "m"],
+            &[],
+            10,
+        );
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         let exact = labels.iter().position(|l| *l == "match").unwrap();
         let fuzzy = labels.iter().position(|l| *l == "m_a_t_c_h").unwrap();
@@ -487,15 +550,15 @@ mod tests {
     fn snippets_carry_a_caret_marker() {
         let items = rust_suggest("f", 1);
         let snippet = items.iter().find(|i| i.kind == Kind::Snippet).unwrap();
-        assert_eq!(snippet.insertion_prefix().is_empty(), false);
+        assert!(!snippet.insertion_prefix().is_empty());
         assert!(snippet.insert.chars().count() >= snippet.caret_offset());
     }
 
     #[test]
     fn applying_a_snippet_replaces_the_prefix_and_places_the_caret() {
         let (text, caret) = ("fn main() {\n    for\n}", 19);
-        let item = Item::new("for — loop", Kind::Snippet)
-            .with_insert("for item in items {\n    $0\n}");
+        let item =
+            Item::new("for — loop", Kind::Snippet).with_insert("for item in items {\n    $0\n}");
         let (new, at) = apply(text, caret, &item);
         assert_eq!(new, "fn main() {\n    for item in items {\n    \n}\n}");
         let chars: Vec<char> = new.chars().collect();

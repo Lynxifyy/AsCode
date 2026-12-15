@@ -187,6 +187,153 @@ impl Drop for Session {
     }
 }
 
+/// Turns raw pty output into text for the terminal view.
+///
+/// The view is plain text, so escape sequences are dropped rather than
+/// interpreted: colours, cursor moves, bracketed paste, and the
+/// `###PS1JSON###` report that shell integration prints before each prompt.
+/// State is kept between calls because a sequence can be split across reads.
+#[derive(Default)]
+pub struct AnsiFilter {
+    state: FilterState,
+    marker: Vec<u8>,
+    json: Vec<u8>,
+    at_line_start: bool,
+    after_json: bool,
+    pending: Vec<u8>,
+}
+
+#[derive(Default, PartialEq)]
+enum FilterState {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+    OscEscape,
+    /// Inside a `###PS1JSON###` block, which is dropped.
+    Json,
+}
+
+const JSON_START: &[u8] = b"###PS1JSON###";
+const JSON_END: &[u8] = b"###PS1END###";
+const JSON_LIMIT: usize = 8 * 1024;
+
+impl AnsiFilter {
+    /// Filter one read. Returns the text to append to the view.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        let mut kept = Vec::with_capacity(bytes.len());
+        for &byte in bytes {
+            if !self.step(byte, &mut kept) {
+                continue;
+            }
+        }
+        self.decode(kept)
+    }
+
+    /// Runs one byte through the escape and marker filters. Returns false when
+    /// the byte was swallowed.
+    fn step(&mut self, byte: u8, kept: &mut Vec<u8>) -> bool {
+        match self.state {
+            FilterState::Ground => {}
+            FilterState::Escape => {
+                self.state = match byte {
+                    b'[' => FilterState::Csi,
+                    b']' | b'P' | b'^' | b'_' => FilterState::Osc,
+                    _ => FilterState::Ground,
+                };
+                return false;
+            }
+            FilterState::Csi => {
+                if (0x40..=0x7e).contains(&byte) {
+                    self.state = FilterState::Ground;
+                }
+                return false;
+            }
+            FilterState::Osc => {
+                self.state = match byte {
+                    0x07 => FilterState::Ground,
+                    0x1b => FilterState::OscEscape,
+                    _ => FilterState::Osc,
+                };
+                return false;
+            }
+            FilterState::OscEscape => {
+                self.state = if byte == b'\\' {
+                    FilterState::Ground
+                } else {
+                    FilterState::Osc
+                };
+                return false;
+            }
+            FilterState::Json => {
+                self.json.push(byte);
+                if self.json.ends_with(JSON_END) || self.json.len() > JSON_LIMIT {
+                    self.state = FilterState::Ground;
+                    self.json.clear();
+                    self.after_json = true;
+                }
+                return false;
+            }
+        }
+
+        if byte == 0x1b {
+            self.state = FilterState::Escape;
+            return false;
+        }
+        if !self.marker.is_empty() || (self.at_line_start && byte == b'#') {
+            self.marker.push(byte);
+            if JSON_START.starts_with(&self.marker) {
+                if self.marker == JSON_START {
+                    self.marker.clear();
+                    self.state = FilterState::Json;
+                    if kept.last() == Some(&b'\n') {
+                        kept.pop();
+                    }
+                }
+                return false;
+            }
+            kept.extend_from_slice(&self.marker);
+            self.marker.clear();
+            self.at_line_start = false;
+            return true;
+        }
+        if self.after_json {
+            if byte == b'\n' || byte == b'\r' {
+                self.at_line_start = true;
+                return false;
+            }
+            self.after_json = false;
+        }
+        if byte == b'\n' {
+            self.at_line_start = true;
+            kept.push(b'\n');
+            return true;
+        }
+        if byte == b'\r' {
+            return false;
+        }
+        self.at_line_start = false;
+        kept.push(byte);
+        true
+    }
+
+    fn decode(&mut self, kept: Vec<u8>) -> String {
+        self.pending.extend_from_slice(&kept);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                let text = text.to_string();
+                self.pending.clear();
+                return text;
+            }
+            Err(error) => error.valid_up_to(),
+        };
+        let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+        self.pending.drain(..valid);
+        text
+    }
+}
+
 /// Strip ANSI escape sequences, for tests and simple terminal views.
 pub fn strip_ansi(input: &[u8]) -> String {
     let mut out = String::new();
@@ -209,6 +356,53 @@ pub fn strip_ansi(input: &[u8]) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn shell_integration_reports_are_dropped() {
+        let mut filter = AnsiFilter::default();
+        let text = filter.push(b"\x1b]633;C\x07hello\x1b]633;D;0\x07\r\n");
+        assert_eq!(text, "hello\n");
+    }
+
+    #[test]
+    fn the_ps1json_block_is_dropped_but_the_prompt_survives() {
+        let mut filter = AnsiFilter::default();
+        let raw = b"\x1b[?2004h\r\n###PS1JSON###\r\n{\r\n  \"pid\": \"\",\r\n  \"exit_code\": \"0\"\r\n}\r\n###PS1END###\r\n$ ";
+        assert_eq!(filter.push(raw), "$ ");
+    }
+
+    #[test]
+    fn a_hash_line_that_is_not_a_marker_is_kept() {
+        let mut filter = AnsiFilter::default();
+        assert_eq!(filter.push(b"# note\n"), "# note\n");
+        assert_eq!(filter.push(b"## another\n"), "## another\n");
+    }
+
+    #[test]
+    fn a_sequence_split_across_reads_is_still_dropped() {
+        let mut filter = AnsiFilter::default();
+        assert_eq!(filter.push(b"\x1b]63"), "");
+        assert_eq!(filter.push(b"3;C\x07ok"), "ok");
+    }
+
+    #[test]
+    fn colours_are_dropped_and_utf8_survives() {
+        let mut filter = AnsiFilter::default();
+        let text = filter.push("\x1b[1;32mgreen\x1b[0m héllo\n".as_bytes());
+        assert_eq!(text, "green héllo\n");
+    }
+
+    #[test]
+    fn a_partial_utf8_character_is_held_back() {
+        let mut filter = AnsiFilter::default();
+        assert_eq!(filter.push(b"caf\xc3"), "caf");
+        assert_eq!(filter.push(b"\xa9"), "é");
+    }
 }
 
 #[cfg(test)]

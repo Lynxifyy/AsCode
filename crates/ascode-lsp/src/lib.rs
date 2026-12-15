@@ -63,10 +63,7 @@ impl FrameReader {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Value>, LspError> {
         self.buffer.extend_from_slice(bytes);
         let mut messages = Vec::new();
-        loop {
-            let Some(header_end) = find_subslice(&self.buffer, b"\r\n\r\n") else {
-                break;
-            };
+        while let Some(header_end) = find_subslice(&self.buffer, b"\r\n\r\n") {
             let header = String::from_utf8_lossy(&self.buffer[..header_end]).to_string();
             let mut length = None;
             for line in header.split("\r\n") {

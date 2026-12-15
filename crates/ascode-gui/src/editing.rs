@@ -126,7 +126,10 @@ pub fn should_auto_close(text: &str, caret: usize, open: char) -> bool {
         None => true,
         Some(p) => {
             p.is_whitespace()
-                || matches!(p, '=' | '(' | '[' | '{' | ',' | ':' | ';' | '!' | '&' | '|' | '<' | '>')
+                || matches!(
+                    p,
+                    '=' | '(' | '[' | '{' | ',' | ':' | ';' | '!' | '&' | '|' | '<' | '>'
+                )
         }
     };
     match open {
@@ -151,7 +154,7 @@ pub fn code_only(lines: &[TokenizedLine]) -> Vec<String> {
                     TokenKind::String | TokenKind::Comment | TokenKind::Property
                 );
                 if blank {
-                    out.extend(std::iter::repeat_n(' ', token.text.chars().count()));
+                    out.extend(std::iter::repeat(' ').take(token.text.chars().count()));
                 } else {
                     out.push_str(&token.text);
                 }
@@ -287,7 +290,11 @@ fn one_edit_apart(a: &str, b: &str) -> bool {
             }
         }
         1 => {
-            let (short, long) = if a.len() < b.len() { (&a, &b) } else { (&b, &a) };
+            let (short, long) = if a.len() < b.len() {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
             let mut i = 0;
             while i < short.len() && short[i] == long[i] {
                 i += 1;
@@ -302,8 +309,20 @@ fn one_edit_apart(a: &str, b: &str) -> bool {
 /// spelling, so anything one edit away from it and used once is a typo.
 fn declared_names(code: &[String]) -> Vec<String> {
     const DECLS: &[&str] = &[
-        "fn", "let", "const", "struct", "enum", "trait", "type", "class", "def", "function",
-        "var", "interface", "impl", "mod",
+        "fn",
+        "let",
+        "const",
+        "struct",
+        "enum",
+        "trait",
+        "type",
+        "class",
+        "def",
+        "function",
+        "var",
+        "interface",
+        "impl",
+        "mod",
     ];
     let mut out = Vec::new();
     for line in code {
@@ -313,7 +332,10 @@ fn declared_names(code: &[String]) -> Vec<String> {
             if !DECLS.contains(&bare) {
                 continue;
             }
-            while tokens.peek().is_some_and(|next| matches!(*next, "mut" | "ref")) {
+            while tokens
+                .peek()
+                .is_some_and(|next| matches!(*next, "mut" | "ref"))
+            {
                 tokens.next();
             }
             if let Some(next) = tokens.next() {
@@ -335,10 +357,21 @@ fn declared_names(code: &[String]) -> Vec<String> {
 ///
 /// The five character minimum and the "used once" rule are what keep real
 /// identifiers such as `form` from being reported.
-pub fn keyword_typos(code: &[String], known: &[&'static str]) -> Vec<Problem> {
+pub fn keyword_typos(code: &[String], raw: &[String], known: &[&'static str]) -> Vec<Problem> {
     let mut declared = declared_names(code);
     declared.sort();
+    // Occurrences are counted in the raw text: a name used again inside a
+    // string is still a name the author spells that way, and counting it keeps
+    // `{count}` from making `count` look like a typo of `counts`.
     let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for line in raw {
+        for word in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if word.is_empty() {
+                continue;
+            }
+            *counts.entry(word.to_string()).or_insert(0) += 1;
+        }
+    }
     let mut candidates: Vec<(u32, u32, String)> = Vec::new();
     for (line_index, line) in code.iter().enumerate() {
         let chars: Vec<char> = line.chars().collect();
@@ -353,10 +386,7 @@ pub fn keyword_typos(code: &[String], known: &[&'static str]) -> Vec<Problem> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            let seen = counts.entry(word.clone()).or_insert(0);
-            *seen += 1;
-            if *seen == 1
-                && word.chars().count() >= 5
+            if word.chars().count() >= 5
                 && !known.contains(&word.as_str())
                 && !declared.contains(&word)
             {
@@ -509,7 +539,11 @@ mod tests {
     #[test]
     fn balanced_code_has_no_delimiter_problems() {
         let mut h = Highlighter::for_path("a.rs");
-        let raw = vec!["fn main() {".to_string(), "    let v = vec![1, 2];".to_string(), "}".to_string()];
+        let raw = vec![
+            "fn main() {".to_string(),
+            "    let v = vec![1, 2];".to_string(),
+            "}".to_string(),
+        ];
         let code = code_only(&h.tokenize_all(&raw, 0));
         let found: Vec<Problem> = problems(&code, &raw)
             .into_iter()
@@ -568,7 +602,9 @@ mod tests {
     fn mixed_indentation_is_a_warning() {
         let raw = vec![" \tlet x = 1;".to_string()];
         let found = problems(&raw, &raw);
-        assert!(found.iter().any(|p| p.message.contains("mixes tabs and spaces")));
+        assert!(found
+            .iter()
+            .any(|p| p.message.contains("mixes tabs and spaces")));
     }
 
     #[test]
@@ -622,7 +658,7 @@ mod span_tests {
     fn typos_are_one_edit_from_a_keyword() {
         let known: &[&'static str] = &["return", "import", "function", "const"];
         let code = vec!["retrun x;".to_string()];
-        let found = keyword_typos(&code, known);
+        let found = keyword_typos(&code, &code, known);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].character, 0);
         assert_eq!(found[0].length, 6);
@@ -633,14 +669,14 @@ mod span_tests {
     fn a_word_used_twice_is_not_a_typo() {
         let known: &[&'static str] = &["return"];
         let code = vec!["retrun = 1;".to_string(), "retrun = 2;".to_string()];
-        assert!(keyword_typos(&code, known).is_empty());
+        assert!(keyword_typos(&code, &code, known).is_empty());
     }
 
     #[test]
     fn short_words_are_left_alone() {
         let known: &[&'static str] = &["for", "fn"];
         let code = vec!["form".to_string(), "fun".to_string()];
-        assert!(keyword_typos(&code, known).is_empty());
+        assert!(keyword_typos(&code, &code, known).is_empty());
     }
 }
 
@@ -655,7 +691,7 @@ mod typo_neighbour_tests {
             "println!(\"b\");".to_string(),
             "pritnln!(\"c\");".to_string(),
         ];
-        let found = keyword_typos(&code, &[]);
+        let found = keyword_typos(&code, &code, &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].line, 2);
         assert!(found[0].message.contains("println"));
@@ -664,7 +700,7 @@ mod typo_neighbour_tests {
     #[test]
     fn one_off_words_are_not_reported() {
         let code = vec!["alpha beta gamma".to_string()];
-        assert!(keyword_typos(&code, &[]).is_empty());
+        assert!(keyword_typos(&code, &code, &[]).is_empty());
     }
 }
 
@@ -680,7 +716,7 @@ mod typo_declaration_tests {
             "}".to_string(),
             "let total = calcluate_total(1);".to_string(),
         ];
-        let found = keyword_typos(&code, &[]);
+        let found = keyword_typos(&code, &code, &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].line, 3);
         assert!(found[0].message.contains("calculate_total"));
@@ -689,6 +725,26 @@ mod typo_declaration_tests {
     #[test]
     fn declarations_are_not_typos_of_each_other() {
         let code = vec!["fn foo_bar() {}".to_string(), "fn foo_baz() {}".to_string()];
-        assert!(keyword_typos(&code, &[]).is_empty());
+        assert!(keyword_typos(&code, &code, &[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod typo_string_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_used_again_inside_a_string_is_not_a_typo() {
+        let code = vec![
+            "let counts = 1;".to_string(),
+            "for (word, count) in &counts {".to_string(),
+            "    println!(\"         \");".to_string(),
+        ];
+        let raw = vec![
+            "let counts = 1;".to_string(),
+            "for (word, count) in &counts {".to_string(),
+            "    println!(\"{count}\");".to_string(),
+        ];
+        assert!(keyword_typos(&code, &raw, &[]).is_empty());
     }
 }

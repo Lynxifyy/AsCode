@@ -14,7 +14,7 @@ use ascode_commands::{default_commands, Command, Registry};
 use ascode_config::Settings;
 use ascode_keymap::{ContextMap, KeyChord, Keymap, Resolution, Resolver};
 use ascode_syntax::{Highlighter, Theme, TokenKind, TokenizedLine};
-use ascode_terminal::{PtySize, Session};
+use ascode_terminal::{AnsiFilter, PtySize, Session};
 use ascode_text::{ops, CursorSet, Position, Range, Selection, TextBuffer};
 use ascode_ui::{layout, Metrics, Rect, Tab, Tabs, WorkbenchVisibility};
 use ascode_workspace::{file_tree, search, DocumentStore, SearchOptions, TreeEntry, TreeOptions};
@@ -318,8 +318,7 @@ pub mod android_ime {
     /// stalls input dispatch long enough for the system to ANR the window, so
     /// a background thread polls them and the workbench only reads atomics.
     fn start_inset_poller() {
-        static STARTED: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if STARTED.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -521,6 +520,7 @@ pub struct EditorApp {
     panel: bool,
     panel_tab: PanelTab,
     terminal: Option<Session>,
+    terminal_filter: AnsiFilter,
     terminal_output: String,
     terminal_input: String,
     tree: Option<TreeEntry>,
@@ -686,6 +686,7 @@ impl EditorApp {
             panel: false,
             panel_tab: PanelTab::Problems,
             terminal: None,
+            terminal_filter: AnsiFilter::default(),
             terminal_output: String::new(),
             terminal_input: String::new(),
             tree: None,
@@ -926,15 +927,19 @@ impl EditorApp {
             }
             "workbench.action.zoomIn" | "editor.action.fontZoomIn" => {
                 let size = self.settings.get_i64("editor.fontSize").unwrap_or(14);
-                self.settings
-                    .set("editor.fontSize", serde_json::Value::from((size + 1).min(40)));
+                self.settings.set(
+                    "editor.fontSize",
+                    serde_json::Value::from((size + 1).min(40)),
+                );
                 save_settings(&self.settings);
                 self.needs_job = true;
             }
             "workbench.action.zoomOut" | "editor.action.fontZoomOut" => {
                 let size = self.settings.get_i64("editor.fontSize").unwrap_or(14);
-                self.settings
-                    .set("editor.fontSize", serde_json::Value::from((size - 1).max(8)));
+                self.settings.set(
+                    "editor.fontSize",
+                    serde_json::Value::from((size - 1).max(8)),
+                );
                 save_settings(&self.settings);
                 self.needs_job = true;
             }
@@ -1085,8 +1090,8 @@ impl EditorApp {
         if let Some(session) = self.terminal.as_mut() {
             if let Ok(bytes) = session.read_available() {
                 if !bytes.is_empty() {
-                    self.terminal_output
-                        .push_str(&String::from_utf8_lossy(&bytes));
+                    let text = self.terminal_filter.push(&bytes);
+                    self.terminal_output.push_str(&text);
                     if self.terminal_output.len() > 200_000 {
                         let cut = self.terminal_output.len() - 100_000;
                         self.terminal_output.drain(..cut);
@@ -1880,25 +1885,25 @@ impl EditorApp {
         let mut action: Option<(&'static str, PathBuf)> = None;
         let response = ui.response();
         egui::Popup::context_menu(&response).show(|ui| {
-                if ui.button("Open").clicked() {
-                    action = Some(("open", target.clone()));
-                }
-                if ui.button("New File…").clicked() {
-                    action = Some(("new-file", target.clone()));
-                }
-                if ui.button("New Folder…").clicked() {
-                    action = Some(("new-folder", target.clone()));
-                }
-                if ui.button("Rename…").clicked() {
-                    action = Some(("rename", target.clone()));
-                }
-                if ui.button("Delete").clicked() {
-                    action = Some(("delete", target.clone()));
-                }
-                if ui.button("Copy Path").clicked() {
-                    action = Some(("copy", target.clone()));
-                }
-            });
+            if ui.button("Open").clicked() {
+                action = Some(("open", target.clone()));
+            }
+            if ui.button("New File…").clicked() {
+                action = Some(("new-file", target.clone()));
+            }
+            if ui.button("New Folder…").clicked() {
+                action = Some(("new-folder", target.clone()));
+            }
+            if ui.button("Rename…").clicked() {
+                action = Some(("rename", target.clone()));
+            }
+            if ui.button("Delete").clicked() {
+                action = Some(("delete", target.clone()));
+            }
+            if ui.button("Copy Path").clicked() {
+                action = Some(("copy", target.clone()));
+            }
+        });
         let Some((kind, target)) = action else {
             return;
         };
@@ -1954,8 +1959,7 @@ impl EditorApp {
                 self.notify("Explorer refreshed");
             }
             Some("collapse") => {
-                ui.ctx()
-                    .data_mut(|data| data.clear());
+                ui.ctx().data_mut(|data| data.clear());
                 self.notify("Folders collapsed");
             }
             _ => {}
@@ -2129,9 +2133,9 @@ impl EditorApp {
                 if self.welcome_tab {
                     tabs.push((0, "Welcome".into()));
                 }
-                for index in 0..self.open.len() {
-                    let title = self.open[index].title();
-                    let title = if self.open[index].dirty {
+                for (index, tab) in self.open.iter().enumerate() {
+                    let title = tab.title();
+                    let title = if tab.dirty {
                         format!("● {title}")
                     } else {
                         title
@@ -2325,48 +2329,52 @@ impl EditorApp {
                     1.0,
                 );
                 let mut x = remote.right();
-                let mut left_item = |ui: &mut egui::Ui,
-                                     text: &str,
-                                     id: &str,
-                                     icon: Option<icons::Icon>| {
-                    let galley = ui.painter().layout_no_wrap(
-                        text.to_owned(),
-                        font.clone(),
-                        colors.status_text,
-                    );
-                    let width = galley.size().x + if icon.is_some() { 26.0 } else { 18.0 };
-                    let item = egui::Rect::from_min_size(
-                        egui::Pos2::new(x, rect.top()),
-                        egui::Vec2::new(width, STATUS_HEIGHT),
-                    );
-                    x += width;
-                    let response =
-                        ui.interact(item, egui::Id::new(("status-left", id)), egui::Sense::click());
-                    if response.hovered() {
-                        ui.painter()
-                            .rect_filled(item, 0.0, egui::Color32::from_white_alpha(30));
-                    }
-                    let mut text_x = item.left() + 9.0;
-                    if let Some(icon) = icon {
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_center_size(
-                                egui::Pos2::new(item.left() + 12.0, item.center().y),
-                                egui::Vec2::splat(13.0),
-                            ),
-                            icon,
+                let mut left_item =
+                    |ui: &mut egui::Ui, text: &str, id: &str, icon: Option<icons::Icon>| {
+                        let galley = ui.painter().layout_no_wrap(
+                            text.to_owned(),
+                            font.clone(),
                             colors.status_text,
-                            1.0,
                         );
-                        text_x = item.left() + 22.0;
-                    }
-                    ui.painter().galley(
-                        egui::Pos2::new(text_x, item.center().y - galley.size().y / 2.0),
-                        galley,
-                        colors.status_text,
-                    );
-                    response
-                };
+                        let width = galley.size().x + if icon.is_some() { 26.0 } else { 18.0 };
+                        let item = egui::Rect::from_min_size(
+                            egui::Pos2::new(x, rect.top()),
+                            egui::Vec2::new(width, STATUS_HEIGHT),
+                        );
+                        x += width;
+                        let response = ui.interact(
+                            item,
+                            egui::Id::new(("status-left", id)),
+                            egui::Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.painter().rect_filled(
+                                item,
+                                0.0,
+                                egui::Color32::from_white_alpha(30),
+                            );
+                        }
+                        let mut text_x = item.left() + 9.0;
+                        if let Some(icon) = icon {
+                            icons::paint(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    egui::Pos2::new(item.left() + 12.0, item.center().y),
+                                    egui::Vec2::splat(13.0),
+                                ),
+                                icon,
+                                colors.status_text,
+                                1.0,
+                            );
+                            text_x = item.left() + 22.0;
+                        }
+                        ui.painter().galley(
+                            egui::Pos2::new(text_x, item.center().y - galley.size().y / 2.0),
+                            galley,
+                            colors.status_text,
+                        );
+                        response
+                    };
                 let branch = if self.root.join(".git").exists() {
                     "main".to_string()
                 } else {
@@ -2379,8 +2387,13 @@ impl EditorApp {
                 let errors = self.problems.iter().filter(|p| p.is_error()).count();
                 let warnings = self.problems.len() - errors;
                 if left_item(ui, &errors.to_string(), "errors", Some(icons::Icon::Error)).clicked()
-                    || left_item(ui, &warnings.to_string(), "warnings", Some(icons::Icon::Warning))
-                        .clicked()
+                    || left_item(
+                        ui,
+                        &warnings.to_string(),
+                        "warnings",
+                        Some(icons::Icon::Warning),
+                    )
+                    .clicked()
                 {
                     self.panel = true;
                     self.panel_tab = PanelTab::Problems;
@@ -2442,7 +2455,13 @@ impl EditorApp {
                 }
                 let eol = self
                     .active_doc()
-                    .map(|doc| if doc.text.contains("\r\n") { "CRLF" } else { "LF" })
+                    .map(|doc| {
+                        if doc.text.contains("\r\n") {
+                            "CRLF"
+                        } else {
+                            "LF"
+                        }
+                    })
                     .unwrap_or("LF");
                 if right_item(ui, eol, None, "eol").clicked() {
                     self.toggle_eol();
@@ -2463,7 +2482,11 @@ impl EditorApp {
                     match selection {
                         Some(range) if !range.is_empty() => {
                             let lines = range.end().line as i64 - range.start().line as i64 + 1;
-                            format!("Ln {}, Col {} ({lines} selected)", self.cursor.line + 1, self.cursor.character + 1)
+                            format!(
+                                "Ln {}, Col {} ({lines} selected)",
+                                self.cursor.line + 1,
+                                self.cursor.character + 1
+                            )
                         }
                         _ => format!(
                             "Ln {}, Col {}",
@@ -2630,7 +2653,11 @@ impl EditorApp {
                                 });
                             if let Some(problem) = jump {
                                 self.goto_line(problem.line + 1);
-                                self.notify(format!("{}: {}", problem.severity.label(), problem.message));
+                                self.notify(format!(
+                                    "{}: {}",
+                                    problem.severity.label(),
+                                    problem.message
+                                ));
                             }
                         }
                     }
@@ -2830,12 +2857,13 @@ impl EditorApp {
 
         if active {
             if let Some(at) = self.pending_caret.take() {
-                if let Some(mut state) =
-                    egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
+                if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
                 {
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        egui::text::CCursor::new(at),
-                    )));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(at),
+                        )));
                     state.store(ui.ctx(), id);
                 }
             }
@@ -2870,12 +2898,13 @@ impl EditorApp {
                     .translate(output.galley_pos.to_vec2());
                 let box_rect = egui::Rect::from_min_max(
                     from.min,
-                    egui::pos2(
-                        to.min.x.max(from.min.x + 7.0),
-                        from.min.y + from.height(),
-                    ),
+                    egui::pos2(to.min.x.max(from.min.x + 7.0), from.min.y + from.height()),
                 );
-                let color = if problem.is_error() { error_red } else { warning_amber };
+                let color = if problem.is_error() {
+                    error_red
+                } else {
+                    warning_amber
+                };
                 painter.rect_stroke(
                     box_rect.expand(1.0),
                     2.0,
@@ -3468,7 +3497,7 @@ impl EditorApp {
         let mut known: Vec<&'static str> = doc.highlighter.keywords().to_vec();
         known.extend_from_slice(doc.highlighter.types());
         let mut found = editing::problems(&code, &raw);
-        found.extend(editing::keyword_typos(&code, &known));
+        found.extend(editing::keyword_typos(&code, &raw, &known));
         found.sort_by_key(|problem| (problem.line, problem.character));
         self.problems = found;
     }
@@ -3800,7 +3829,9 @@ impl EditorApp {
                         }
                     }
                     if matches.is_empty() {
-                        ui.label(egui::RichText::new("No matching results").color(self.colors.muted));
+                        ui.label(
+                            egui::RichText::new("No matching results").color(self.colors.muted),
+                        );
                     }
                 });
             if let Some(id) = chosen {
@@ -4235,8 +4266,7 @@ fn tree_node(
     } else {
         let selected = active.as_ref() == Some(&entry.path);
         let icon = file_icon(&entry.name);
-        let response = ui
-            .selectable_label(selected, format!("{icon} {}", entry.name));
+        let response = ui.selectable_label(selected, format!("{icon} {}", entry.name));
         if response.clicked() {
             *to_open = Some(entry.path.clone());
         }

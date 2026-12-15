@@ -46,6 +46,7 @@ fn skip_dir(path: &Path) -> bool {
             | ".gradle"
             | "jniLibs"
             | ".openhands"
+            | ".agents"
     )
 }
 
