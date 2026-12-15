@@ -10,14 +10,30 @@ mod languages;
 mod theme;
 mod token;
 
-pub use languages::{language_for_id, language_for_path, make_language, LanguageId};
+pub use languages::{
+    all_language_ids, language_for_id, language_for_path, make_language, LanguageId,
+};
 pub use theme::{Theme, ThemeKind, TokenStyle};
 pub use token::{LineState, Token, TokenKind, TokenizedLine};
+
+/// The language for a name such as `rust` or `typescript`.
+pub fn language_for_id_str(name: &str) -> Option<Box<dyn Language>> {
+    LanguageId::from_name(name).map(make_language)
+}
 
 /// A language that can highlight one line at a time.
 pub trait Language: Send + Sync {
     fn id(&self) -> LanguageId;
     fn line_comment(&self) -> &'static str;
+    /// Words the language treats as keywords. Completion, hover and the
+    /// problems panel read this, so it has to match the lexer's own list.
+    fn keywords(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Built-in type names for the same purposes.
+    fn types(&self) -> &'static [&'static str] {
+        &[]
+    }
     fn block_comment(&self) -> Option<(&'static str, &'static str)>;
     /// Tokenize `line` starting from `state`, returning the next state.
     fn tokenize(&self, line: &str, state: LineState) -> (Vec<Token>, LineState);
@@ -48,6 +64,14 @@ impl Highlighter {
 
     pub fn line_comment(&self) -> &'static str {
         self.language.line_comment()
+    }
+
+    pub fn keywords(&self) -> &'static [&'static str] {
+        self.language.keywords()
+    }
+
+    pub fn types(&self) -> &'static [&'static str] {
+        self.language.types()
     }
 
     /// Re-lex `lines`, reusing cached states for lines above `dirty_from`.

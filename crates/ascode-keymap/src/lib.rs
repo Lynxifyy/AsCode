@@ -444,6 +444,8 @@ impl Keymap {
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("ctrl+shift+f", "workbench.action.findInFiles", None),
             ("ctrl+f", "actions.find", Some("editorFocus")),
+            ("ctrl+space", "editor.action.triggerSuggest", Some("editorFocus")),
+            ("ctrl+\\", "workbench.action.splitEditor", None),
             (
                 "ctrl+h",
                 "editor.action.startFindReplaceAction",

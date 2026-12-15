@@ -4,6 +4,8 @@
 //! what keeps both targets at feature parity.
 
 mod chrome;
+mod completion;
+mod editing;
 mod icons;
 
 use std::path::{Path, PathBuf};
@@ -27,10 +29,34 @@ enum PanelTab {
     Terminal,
 }
 
+/// The suggestion popup: the rows and which one the arrow keys are on.
+struct CompletionState {
+    items: Vec<completion::Item>,
+    selected: usize,
+}
+
+/// The in-file find bar.
+#[derive(Default)]
+struct FindState {
+    open: bool,
+    query: String,
+    replace: String,
+    matches: Vec<usize>,
+    current: usize,
+    focus: bool,
+}
+
+/// A transient message in the bottom-right corner.
+struct Toast {
+    text: String,
+    born: std::time::Instant,
+}
+
 struct Palette {
     query: String,
     items: Vec<(String, String)>,
     mode: PaletteMode,
+    selected: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +64,7 @@ enum PaletteMode {
     Commands,
     Files,
     GotoLine,
+    Language,
 }
 
 /// In-app file browser. Android has no OS file dialog and scoped storage
@@ -130,7 +157,7 @@ impl OpenDocument {
         self.tokens = self.highlighter.tokenize_all(&lines, 0);
     }
 
-    fn rebuild_job(&mut self, theme: &Theme, font_size: f32) {
+    fn rebuild_job(&mut self, theme: &Theme, font_size: f32, wrap: f32) {
         let mut job = LayoutJob::default();
         let font = FontId::monospace(font_size);
         let plain = parse_color(&theme.style(TokenKind::Plain).color);
@@ -160,7 +187,7 @@ impl OpenDocument {
                 );
             }
         }
-        job.wrap.max_width = f32::INFINITY;
+        job.wrap.max_width = wrap;
         self.highlight_job = job;
     }
 
@@ -522,6 +549,26 @@ pub struct EditorApp {
     welcome_tab: bool,
     show_welcome: bool,
     welcome_on_startup: bool,
+    completion: Option<CompletionState>,
+    completion_forced: bool,
+    completion_suppressed: bool,
+    caret_char: usize,
+    caret_screen: Option<egui::Rect>,
+    pending_caret: Option<usize>,
+    pending_accept: Option<usize>,
+    text_changed: bool,
+    problems: Vec<editing::Problem>,
+    problems_key: (usize, u64),
+    split: bool,
+    split_doc: usize,
+    toast: Option<Toast>,
+    find: FindState,
+    history: Vec<String>,
+    history_cursor: Option<usize>,
+    output: Vec<String>,
+    word_wrap: bool,
+    pending_recent: Option<PathBuf>,
+    recent: Vec<PathBuf>,
 }
 
 const TITLE_HEIGHT: f32 = 35.0;
@@ -595,6 +642,7 @@ impl EditorApp {
     /// data directory because the process working directory is `/`.
     pub fn new_with_root(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let settings = load_settings();
+        let recent = load_recent(&settings);
         let theme = Theme::by_name(&settings.theme_name());
         let theme_kind = theme.kind;
         let mut style = (*cc.egui_ctx.style()).clone();
@@ -666,6 +714,26 @@ impl EditorApp {
             welcome_tab: false,
             show_welcome: false,
             welcome_on_startup: true,
+            completion: None,
+            completion_forced: false,
+            completion_suppressed: false,
+            caret_char: 0,
+            caret_screen: None,
+            pending_caret: None,
+            pending_accept: None,
+            text_changed: false,
+            problems: Vec::new(),
+            problems_key: (0, 0),
+            split: false,
+            split_doc: 0,
+            toast: None,
+            find: FindState::default(),
+            history: Vec::new(),
+            history_cursor: None,
+            output: Vec::new(),
+            word_wrap: false,
+            pending_recent: None,
+            recent,
         };
         app.refresh_tree();
         app.open_welcome();
@@ -696,7 +764,23 @@ impl EditorApp {
         self.tree = file_tree(&self.root, &options).ok();
     }
 
+    /// Record a file in the recent list, most recent first.
+    fn remember_recent(&mut self, path: &Path) {
+        self.recent.retain(|entry| entry != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(10);
+        let list: Vec<serde_json::Value> = self
+            .recent
+            .iter()
+            .map(|entry| serde_json::Value::from(entry.display().to_string()))
+            .collect();
+        self.settings
+            .set("workbench.recentFiles", serde_json::Value::Array(list));
+        save_settings(&self.settings);
+    }
+
     fn open_path(&mut self, path: &Path) {
+        self.remember_recent(path);
         self.show_welcome = false;
         if let Some(index) = self.open.iter().position(|d| d.path == path) {
             self.active = index;
@@ -742,6 +826,7 @@ impl EditorApp {
             doc.path = target;
         }
         let text = doc.buffer.text();
+        let mut saved = None;
         match ascode_platform::write_atomic(&doc.path, text.as_bytes()) {
             Ok(()) => {
                 doc.buffer.mark_saved();
@@ -749,9 +834,19 @@ impl EditorApp {
                 doc.text = text;
                 let path = doc.path.clone();
                 self.tabs.mark_dirty(&path_to_uri(&path), false);
-                self.status = format!("Saved {}", path.display());
+                saved = Some(path);
             }
-            Err(error) => self.status = format!("Save failed: {error}"),
+            Err(error) => {
+                let message = format!("Save failed: {error}");
+                self.notify(message);
+            }
+        }
+        if let Some(path) = saved {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            self.notify(format!("Saved {name}"));
         }
     }
 
@@ -775,12 +870,10 @@ impl EditorApp {
                 self.panel_tab = PanelTab::Terminal;
                 self.ensure_terminal();
             }
-            "workbench.action.closeActiveEditor" => {
-                if self.open.len() > 1 {
-                    self.open.remove(self.active);
-                    self.tabs.close(&path_to_uri(&PathBuf::from("")));
-                    self.active = self.active.min(self.open.len() - 1);
-                    self.needs_job = true;
+            "workbench.action.closeActiveEditor" => self.close_tab(self.active + 1),
+            "workbench.action.closeAllEditors" => {
+                while !self.open.is_empty() {
+                    self.close_tab(1);
                 }
             }
             "workbench.action.nextEditor" => self.cycle_tab(1),
@@ -838,6 +931,42 @@ impl EditorApp {
                 self.show_activity(Activity::Search);
                 self.focus_search = true;
             }
+            "editor.action.toggleWordWrap" => {
+                self.word_wrap = !self.word_wrap;
+                self.needs_job = true;
+                let state = if self.word_wrap { "on" } else { "off" };
+                self.notify(format!("Word wrap: {state}"));
+            }
+            "workbench.action.zoomIn" | "editor.action.fontZoomIn" => {
+                let size = self.settings.get_i64("editor.fontSize").unwrap_or(14);
+                self.settings
+                    .set("editor.fontSize", serde_json::Value::from((size + 1).min(40)));
+                save_settings(&self.settings);
+                self.needs_job = true;
+            }
+            "workbench.action.zoomOut" | "editor.action.fontZoomOut" => {
+                let size = self.settings.get_i64("editor.fontSize").unwrap_or(14);
+                self.settings
+                    .set("editor.fontSize", serde_json::Value::from((size - 1).max(8)));
+                save_settings(&self.settings);
+                self.needs_job = true;
+            }
+            "workbench.action.zoomReset" | "editor.action.fontZoomReset" => {
+                self.settings
+                    .set("editor.fontSize", serde_json::Value::from(14));
+                save_settings(&self.settings);
+                self.needs_job = true;
+            }
+            "editor.action.triggerSuggest" => {
+                self.completion_forced = true;
+            }
+            "workbench.action.splitEditor" => self.toggle_split(),
+            "actions.find" | "editor.action.startFindReplaceAction" => {
+                self.find.open = true;
+                self.find.focus = true;
+            }
+            "editor.action.nextMatchFindAction" => self.find_step(1),
+            "editor.action.previousMatchFindAction" => self.find_step(-1),
             "editor.action.formatDocument" => {
                 self.status = "No formatter configured for this document".into()
             }
@@ -925,11 +1054,16 @@ impl EditorApp {
                 .chain(self.root_files())
                 .collect(),
             PaletteMode::GotoLine => Vec::new(),
+            PaletteMode::Language => ascode_syntax::all_language_ids()
+                .into_iter()
+                .map(|id| (id.as_str().to_string(), id.display().to_string()))
+                .collect(),
         };
         self.palette = Some(Palette {
             query: String::new(),
             items,
             mode,
+            selected: 0,
         });
     }
 
@@ -975,7 +1109,25 @@ impl EditorApp {
         }
     }
 
+    /// Walk the terminal's command history with the arrow keys.
+    fn recall_history(&mut self, delta: i32) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match self.history_cursor {
+            Some(index) => (index as i32 + delta).clamp(0, self.history.len() as i32 - 1) as usize,
+            None => self.history.len() - 1,
+        };
+        self.history_cursor = Some(next);
+        self.terminal_input = self.history[next].clone();
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Ctrl+Space is the standard "show suggestions" chord and egui has no
+        // binding for it, so it is consumed here.
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
+            self.completion_forced = true;
+        }
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
         for event in events {
@@ -1101,18 +1253,22 @@ impl EditorApp {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
 
-                // Window controls and layout toggles, laid out from the right.
-                let mut x = rect.right() - 2.0;
-                for (index, (width, icon, action)) in [
-                    (46.0, icons::Icon::Close, WindowAction::Close),
-                    (46.0, icons::Icon::Maximize, WindowAction::Maximize),
-                    (46.0, icons::Icon::Minimize, WindowAction::Minimize),
+                // Layout toggles, and on the desktop the window controls. A
+                // phone or tablet has no window to minimise, so drawing
+                // minimise/maximise/close there would be a lie.
+                let mut controls: Vec<(f32, icons::Icon, WindowAction)> = vec![
                     (34.0, icons::Icon::SplitEditor, WindowAction::Split),
                     (34.0, icons::Icon::Layout, WindowAction::Layout),
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                ];
+                if cfg!(not(target_os = "android")) {
+                    controls.extend([
+                        (46.0, icons::Icon::Close, WindowAction::Close),
+                        (46.0, icons::Icon::Maximize, WindowAction::Maximize),
+                        (46.0, icons::Icon::Minimize, WindowAction::Minimize),
+                    ]);
+                }
+                let mut x = rect.right() - 2.0;
+                for (index, (width, icon, action)) in controls.into_iter().enumerate() {
                     let area = egui::Rect::from_min_size(
                         egui::Pos2::new(x - width, rect.top()),
                         egui::Vec2::new(width, TITLE_HEIGHT),
@@ -1124,7 +1280,7 @@ impl EditorApp {
                         egui::Sense::click(),
                     );
                     if response.hovered() {
-                        let fill = if index < 3 {
+                        let fill = if matches!(action, WindowAction::Close) {
                             egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
                         } else {
                             colors.hover
@@ -1150,9 +1306,7 @@ impl EditorApp {
                             WindowAction::Minimize => {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true))
                             }
-                            WindowAction::Split => {
-                                self.status = "Split editor is not implemented yet".into()
-                            }
+                            WindowAction::Split => self.toggle_split(),
                             WindowAction::Layout => self.sidebar = !self.sidebar,
                         }
                     }
@@ -1690,16 +1844,227 @@ impl EditorApp {
                             .strong()
                             .color(colors.text),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        if chrome::icon_button(
+                            ui,
+                            icons::Icon::Ellipsis,
+                            18.0,
+                            colors.muted,
+                            colors.hover,
+                        )
+                        .clicked()
+                        {
+                            self.explorer_header_menu(ui);
+                        }
+                        if chrome::icon_button(
+                            ui,
+                            icons::Icon::Refresh,
+                            18.0,
+                            colors.muted,
+                            colors.hover,
+                        )
+                        .clicked()
+                        {
+                            self.refresh_tree();
+                            self.notify("Explorer refreshed");
+                        }
+                    });
                 });
                 if let Some(tree) = self.tree.clone() {
                     let mut to_open = None;
+                    let mut context = None;
                     let active_path = self.active_doc().map(|d| d.path.clone());
-                    tree_node(ui, &tree, 0, &mut to_open, &active_path);
+                    tree_node(ui, &tree, 0, &mut to_open, &active_path, &mut context);
                     if let Some(path) = to_open {
                         self.open_path(&path);
                     }
+                    if let Some(path) = context {
+                        self.explorer_menu(ui, &path);
+                    }
                 }
             });
+    }
+
+    /// Right-click menu for a file or folder in the tree.
+    fn explorer_menu(&mut self, ui: &mut egui::Ui, path: &Path) {
+        let target = path.to_path_buf();
+        let is_dir = target.is_dir();
+        let mut action: Option<(&'static str, PathBuf)> = None;
+        let response = ui.response();
+        egui::Popup::context_menu(&response).show(|ui| {
+                if ui.button("Open").clicked() {
+                    action = Some(("open", target.clone()));
+                }
+                if ui.button("New File…").clicked() {
+                    action = Some(("new-file", target.clone()));
+                }
+                if ui.button("New Folder…").clicked() {
+                    action = Some(("new-folder", target.clone()));
+                }
+                if ui.button("Rename…").clicked() {
+                    action = Some(("rename", target.clone()));
+                }
+                if ui.button("Delete").clicked() {
+                    action = Some(("delete", target.clone()));
+                }
+                if ui.button("Copy Path").clicked() {
+                    action = Some(("copy", target.clone()));
+                }
+            });
+        let Some((kind, target)) = action else {
+            return;
+        };
+        match kind {
+            "open" => {
+                if is_dir {
+                    self.refresh_tree();
+                } else {
+                    self.open_path(&target);
+                }
+            }
+            "new-file" => self.create_entry(&target, false),
+            "new-folder" => self.create_entry(&target, true),
+            "rename" => self.rename_entry(&target),
+            "delete" => self.delete_entry(&target),
+            "copy" => {
+                let text = target.display().to_string();
+                ui.ctx().copy_text(text.clone());
+                self.notify(format!("Copied {text}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn explorer_header_menu(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        let response = ui.response();
+        egui::Popup::context_menu(&response).show(|ui| {
+            if ui.button("New File…").clicked() {
+                action = Some("new-file");
+            }
+            if ui.button("New Folder…").clicked() {
+                action = Some("new-folder");
+            }
+            if ui.button("Refresh Explorer").clicked() {
+                action = Some("refresh");
+            }
+            if ui.button("Collapse Folders").clicked() {
+                action = Some("collapse");
+            }
+        });
+        match action {
+            Some("new-file") => {
+                let root = self.root.clone();
+                self.create_entry(&root, false);
+            }
+            Some("new-folder") => {
+                let root = self.root.clone();
+                self.create_entry(&root, true);
+            }
+            Some("refresh") => {
+                self.refresh_tree();
+                self.notify("Explorer refreshed");
+            }
+            Some("collapse") => {
+                ui.ctx()
+                    .data_mut(|data| data.clear());
+                self.notify("Folders collapsed");
+            }
+            _ => {}
+        }
+    }
+
+    /// Create a file or folder next to `parent` with a generated name.
+    fn create_entry(&mut self, parent: &Path, folder: bool) {
+        let base = if parent.is_dir() {
+            parent.to_path_buf()
+        } else {
+            parent.parent().unwrap_or(&self.root).to_path_buf()
+        };
+        let mut index = 1;
+        let path = loop {
+            let name = if folder {
+                format!("new-folder{index}")
+            } else {
+                format!("untitled-{index}.txt")
+            };
+            let candidate = base.join(name);
+            if !candidate.exists() {
+                break candidate;
+            }
+            index += 1;
+        };
+        let result = if folder {
+            std::fs::create_dir_all(&path)
+        } else {
+            std::fs::write(&path, "")
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_tree();
+                if !folder {
+                    self.open_path(&path);
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.notify(format!("Created {name}"));
+            }
+            Err(error) => self.notify(format!("Could not create: {error}")),
+        }
+    }
+
+    fn rename_entry(&mut self, path: &Path) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let new_name = if name.contains("-renamed") {
+            name.clone()
+        } else if let Some((stem, ext)) = name.rsplit_once('.') {
+            format!("{stem}-renamed.{ext}")
+        } else {
+            format!("{name}-renamed")
+        };
+        let target = path.with_file_name(new_name);
+        match std::fs::rename(path, &target) {
+            Ok(()) => {
+                if let Some(index) = self.open.iter().position(|doc| doc.path == path) {
+                    self.open.remove(index);
+                    self.active = self.active.min(self.open.len().saturating_sub(1));
+                }
+                self.refresh_tree();
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.notify(format!("Renamed to {name}"));
+            }
+            Err(error) => self.notify(format!("Rename failed: {error}")),
+        }
+    }
+
+    fn delete_entry(&mut self, path: &Path) {
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        match result {
+            Ok(()) => {
+                self.open.retain(|doc| doc.path != path);
+                self.active = self.active.min(self.open.len().saturating_sub(1));
+                self.refresh_tree();
+                self.needs_job = true;
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.notify(format!("Deleted {name}"));
+            }
+            Err(error) => self.notify(format!("Delete failed: {error}")),
+        }
     }
 
     fn search_view(&mut self, ui: &mut egui::Ui) {
@@ -1973,7 +2338,10 @@ impl EditorApp {
                     1.0,
                 );
                 let mut x = remote.right();
-                let mut left_item = |ui: &mut egui::Ui, text: &str, icon: Option<icons::Icon>| {
+                let mut left_item = |ui: &mut egui::Ui,
+                                     text: &str,
+                                     id: &str,
+                                     icon: Option<icons::Icon>| {
                     let galley = ui.painter().layout_no_wrap(
                         text.to_owned(),
                         font.clone(),
@@ -1985,11 +2353,8 @@ impl EditorApp {
                         egui::Vec2::new(width, STATUS_HEIGHT),
                     );
                     x += width;
-                    let response = ui.interact(
-                        item,
-                        egui::Id::new(("status-left", text)),
-                        egui::Sense::click(),
-                    );
+                    let response =
+                        ui.interact(item, egui::Id::new(("status-left", id)), egui::Sense::click());
                     if response.hovered() {
                         ui.painter()
                             .rect_filled(item, 0.0, egui::Color32::from_white_alpha(30));
@@ -2023,9 +2388,16 @@ impl EditorApp {
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "workspace".into())
                 };
-                left_item(ui, &branch, Some(icons::Icon::Branch));
-                left_item(ui, "0", Some(icons::Icon::Error));
-                left_item(ui, "0", Some(icons::Icon::Warning));
+                left_item(ui, &branch, "branch", Some(icons::Icon::Branch));
+                let errors = self.problems.iter().filter(|p| p.is_error()).count();
+                let warnings = self.problems.len() - errors;
+                if left_item(ui, &errors.to_string(), "errors", Some(icons::Icon::Error)).clicked()
+                    || left_item(ui, &warnings.to_string(), "warnings", Some(icons::Icon::Warning))
+                        .clicked()
+                {
+                    self.panel = true;
+                    self.panel_tab = PanelTab::Problems;
+                }
 
                 let mut xr = rect.right();
                 let mut right_item = |ui: &mut egui::Ui,
@@ -2078,25 +2450,46 @@ impl EditorApp {
                     .active_doc()
                     .map(|doc| (doc.language.clone(), doc.dirty))
                     .unwrap_or_else(|| ("Plain Text".into(), false));
-                right_item(ui, &language, None, "language");
-                right_item(ui, "LF", None, "eol");
+                if right_item(ui, &language, None, "language").clicked() {
+                    self.open_palette(PaletteMode::Language);
+                }
+                let eol = self
+                    .active_doc()
+                    .map(|doc| if doc.text.contains("\r\n") { "CRLF" } else { "LF" })
+                    .unwrap_or("LF");
+                if right_item(ui, eol, None, "eol").clicked() {
+                    self.toggle_eol();
+                }
                 right_item(ui, "UTF-8", None, "encoding");
-                right_item(
+                if right_item(
                     ui,
                     &format!("Spaces: {}", self.settings.tab_size()),
                     None,
                     "indent",
-                );
-                right_item(
-                    ui,
-                    &format!(
-                        "Ln {}, Col {}",
-                        self.cursor.line + 1,
-                        self.cursor.character + 1
-                    ),
-                    None,
-                    "position",
-                );
+                )
+                .clicked()
+                {
+                    self.cycle_indent();
+                }
+                let position = if let Some(doc) = self.active_doc() {
+                    let selection = doc.buffer.cursors().items().first().copied();
+                    match selection {
+                        Some(range) if !range.is_empty() => {
+                            let lines = range.end().line as i64 - range.start().line as i64 + 1;
+                            format!("Ln {}, Col {} ({lines} selected)", self.cursor.line + 1, self.cursor.character + 1)
+                        }
+                        _ => format!(
+                            "Ln {}, Col {}",
+                            self.cursor.line + 1,
+                            self.cursor.character + 1
+                        ),
+                    }
+                } else {
+                    String::new()
+                };
+                if right_item(ui, &position, None, "position").clicked() {
+                    self.open_palette(PaletteMode::GotoLine);
+                }
                 let _ = dirty;
             });
     }
@@ -2177,30 +2570,107 @@ impl EditorApp {
                 ui.add_space(4.0);
                 match self.panel_tab {
                     PanelTab::Problems => {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "No problems have been detected in the workspace.",
-                                )
-                                .size(12.0)
-                                .color(colors.muted),
-                            );
-                        });
+                        let problems = self.problems.clone();
+                        if problems.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No problems have been detected in the workspace.",
+                                    )
+                                    .size(12.0)
+                                    .color(colors.muted),
+                                );
+                            });
+                        } else {
+                            let mut jump = None;
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for problem in &problems {
+                                        let colour = match problem.severity {
+                                            editing::Severity::Error => {
+                                                egui::Color32::from_rgb(0xF1, 0x4C, 0x4C)
+                                            }
+                                            editing::Severity::Warning => {
+                                                egui::Color32::from_rgb(0xCC, 0xA7, 0x00)
+                                            }
+                                        };
+                                        let row = ui.horizontal(|ui| {
+                                            ui.add_space(10.0);
+                                            let (dot, _) = ui.allocate_exact_size(
+                                                egui::vec2(8.0, 8.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(dot.center(), 4.0, colour);
+                                            ui.label(
+                                                egui::RichText::new(&problem.message)
+                                                    .size(12.0)
+                                                    .color(colors.text),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "[Ln {}, Col {}]",
+                                                    problem.line + 1,
+                                                    problem.character + 1
+                                                ))
+                                                .size(11.0)
+                                                .color(colors.muted),
+                                            );
+                                        });
+                                        let response = ui.interact(
+                                            row.response.rect,
+                                            egui::Id::new((
+                                                "problem",
+                                                problem.line,
+                                                problem.character,
+                                                problem.message.as_str(),
+                                            )),
+                                            egui::Sense::click(),
+                                        );
+                                        if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                row.response.rect,
+                                                2.0,
+                                                colors.hover,
+                                            );
+                                        }
+                                        if response.clicked() {
+                                            jump = Some(problem.clone());
+                                        }
+                                    }
+                                });
+                            if let Some(problem) = jump {
+                                self.goto_line(problem.line + 1);
+                                self.notify(format!("{}: {}", problem.severity.label(), problem.message));
+                            }
+                        }
                     }
                     PanelTab::Output => {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(10.0);
-                            ui.label(egui::RichText::new(&self.status).size(12.0));
-                        });
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for line in &self.output {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(line)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(colors.text),
+                                        )
+                                        .selectable(true),
+                                    );
+                                }
+                            });
                     }
                     PanelTab::Terminal => {
                         self.poll_terminal();
                         egui::ScrollArea::vertical()
                             .stick_to_bottom(true)
                             .max_height(130.0)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
@@ -2208,22 +2678,41 @@ impl EditorApp {
                                             .monospace()
                                             .size(12.0),
                                     )
-                                    .selectable(false),
+                                    .selectable(true),
                                 );
                             });
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut self.terminal_input)
-                                .hint_text("shell command")
-                                .font(egui::FontId::monospace(12.0))
-                                .desired_width(f32::INFINITY),
-                        );
-                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let line = std::mem::take(&mut self.terminal_input);
-                            if let Some(session) = self.terminal.as_mut() {
-                                let _ = session.send_line(&line);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("$").size(12.0).color(colors.muted));
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.terminal_input)
+                                    .hint_text("shell command")
+                                    .font(egui::FontId::monospace(12.0))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if response.has_focus() {
+                                let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                                let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                                if up {
+                                    self.recall_history(-1);
+                                } else if down {
+                                    self.recall_history(1);
+                                }
                             }
-                            response.request_focus();
-                        }
+                            if response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                let line = std::mem::take(&mut self.terminal_input);
+                                if !line.trim().is_empty() {
+                                    self.history.push(line.clone());
+                                    self.history_cursor = None;
+                                }
+                                if let Some(session) = self.terminal.as_mut() {
+                                    let _ = session.send_line(&line);
+                                }
+                                response.request_focus();
+                            }
+                        });
                     }
                 }
             });
@@ -2254,72 +2743,715 @@ impl EditorApp {
                     });
                     return;
                 }
-                let theme = self.theme.clone();
-                let font_size = self.settings.get_i64("editor.fontSize").unwrap_or(14) as f32;
-                let Some(doc) = self.open.get_mut(self.active) else {
-                    return;
-                };
-                if self.needs_job {
-                    doc.rehighlight();
-                    doc.rebuild_job(&theme, font_size);
+                let active = self.active;
+                let height = ui.available_height();
+                let width = ui.available_width();
+                if self.split && self.open.len() > 1 {
+                    let right = self.split_doc.min(self.open.len() - 1);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width / 2.0 - 1.0, height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                self.editor_body(ui, active);
+                            },
+                        );
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(1.0, height), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0.0, colors.border);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width / 2.0 - 1.0, height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                self.editor_body(ui, right);
+                            },
+                        );
+                    });
+                } else {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            self.editor_body(ui, active);
+                        },
+                    );
                 }
-                let job = doc.highlight_job.clone();
-                let text = &mut doc.text;
-                let mut layouter =
-                    move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
-                        ui.painter().layout_job(job.clone())
-                    };
-                let editor_height = ui.available_height();
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
+                if self.find.open {
+                    self.find_bar(ctx);
+                }
+            });
+        self.completion_popup(ctx);
+    }
+
+    /// One editor pane: gutter, text and the caret decorations.
+    fn editor_body(&mut self, ui: &mut egui::Ui, index: usize) -> Option<egui::Rect> {
+        let theme = self.theme.clone();
+        let font_size = self.settings.get_i64("editor.fontSize").unwrap_or(14) as f32;
+        let needs_job = self.needs_job;
+        let active = index == self.active;
+        let accent = self.colors.accent;
+        let doc = self.open.get_mut(index)?;
+        if needs_job {
+            doc.rehighlight();
+            let wrap = if self.word_wrap {
+                (ui.available_width() - 60.0).max(120.0)
+            } else {
+                f32::INFINITY
+            };
+            doc.rebuild_job(&theme, font_size, wrap);
+        }
+        let job = doc.highlight_job.clone();
+        let line_count = doc.buffer.line_count();
+        let gutter = parse_color(&theme.gutter).unwrap_or(Color32::GRAY);
+        let mut numbers = String::with_capacity(line_count as usize * 6);
+        for line in 1..=line_count {
+            numbers.push_str(&format!("{line:>5}\n"));
+        }
+        let id = editor_widget_id(index);
+        let height = ui.available_height();
+        let text = &mut doc.text;
+        let mut layouter = move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
+            ui.painter().layout_job(job.clone())
+        };
+        let output = egui::ScrollArea::both()
+            .id_salt(("editor-scroll", index))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(numbers)
+                                .monospace()
+                                .size(font_size)
+                                .color(gutter),
+                        )
+                        .selectable(false),
+                    );
+                    egui::TextEdit::multiline(text)
+                        .id(id)
+                        .font(egui::FontId::monospace(font_size))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(30)
+                        .min_size(egui::vec2(0.0, height))
+                        .lock_focus(true)
+                        .layouter(&mut layouter)
+                        .show(ui)
+                })
+                .inner
+            })
+            .inner;
+
+        if active {
+            if let Some(at) = self.pending_caret.take() {
+                if let Some(mut state) =
+                    egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
+                {
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(at),
+                    )));
+                    state.store(ui.ctx(), id);
+                }
+            }
+        }
+        let caret_index = output
+            .cursor_range
+            .map(|range| range.primary.index)
+            .unwrap_or(0);
+        let caret_rect = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(caret_index))
+            .translate(output.galley_pos.to_vec2());
+        if active {
+            let painter = ui.painter();
+            // The current line, like VS Code's `editor.lineHighlightBorder`.
+            let row = egui::Rect::from_min_max(
+                egui::pos2(caret_rect.left(), caret_rect.top()),
+                egui::pos2(caret_rect.left() + 4000.0, caret_rect.bottom()),
+            );
+            painter.rect_filled(row, 0.0, egui::Color32::from_white_alpha(6));
+            if let Some((open_at, close_at)) = editing::matching_brackets(text, caret_index) {
+                for at in [open_at, close_at] {
+                    let at_rect = output
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(at))
+                        .translate(output.galley_pos.to_vec2());
+                    let box_rect = egui::Rect::from_min_size(
+                        at_rect.min,
+                        egui::vec2(at_rect.width().max(7.0), at_rect.height()),
+                    );
+                    painter.rect_stroke(
+                        box_rect,
+                        1.0,
+                        egui::Stroke::new(1.0_f32, accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+            }
+        }
+
+        if output.response.changed() {
+            self.needs_job = true;
+            self.text_changed = true;
+        }
+        if active {
+            self.caret_char = caret_index;
+            self.caret_screen = Some(caret_rect);
+            let byte = text
+                .char_indices()
+                .nth(caret_index)
+                .map(|(offset, _)| offset)
+                .unwrap_or(text.len());
+            self.cursor = doc.buffer.position_at(byte);
+        }
+        doc.sync_from_editor();
+        if doc.dirty {
+            let uri = doc.uri.clone();
+            self.tabs.mark_dirty(&uri, true);
+        }
+        Some(caret_rect)
+    }
+
+    /// Keyboard handling that egui's text widget does not do itself:
+    /// the suggestion popup, auto-indent and bracket pairs.
+    fn editor_keys(&mut self, ctx: &egui::Context) {
+        let active = self.active;
+        if self.open.is_empty() {
+            return;
+        }
+        let focused = ctx.memory(|memory| memory.has_focus(editor_widget_id(active)));
+        if !focused {
+            self.completion = None;
+            return;
+        }
+        let tab_size = self.settings.tab_size() as u32;
+        let use_spaces = self.settings.insert_spaces();
+        let mut caret = self.caret_char;
+
+        if let Some(index) = self.pending_accept.take() {
+            self.apply_completion(index);
+            return;
+        }
+
+        let mut navigate: Option<i32> = None;
+        let mut accept = false;
+        let mut dismiss = false;
+        if self.completion.is_some() {
+            ctx.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    navigate = Some(1);
+                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    navigate = Some(-1);
+                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                {
+                    accept = true;
+                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    dismiss = true;
+                }
+            });
+            if accept {
+                let selected = self
+                    .completion
+                    .as_ref()
+                    .map(|state| state.selected)
+                    .unwrap_or(0);
+                self.apply_completion(selected);
+                return;
+            }
+            if dismiss {
+                self.completion = None;
+                return;
+            }
+            if let (Some(delta), Some(state)) = (navigate, self.completion.as_mut()) {
+                let len = state.items.len().max(1) as i32;
+                state.selected = ((state.selected as i32 + delta).rem_euclid(len)) as usize;
+            }
+        }
+
+        let mut enter = false;
+        let mut typed: Vec<char> = Vec::new();
+        ctx.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                enter = true;
+            }
+            input.events.retain(|event| match event {
+                egui::Event::Text(text) if text.chars().count() == 1 => {
+                    let c = text.chars().next().unwrap_or(' ');
+                    if matches!(c, '(' | '[' | '{' | ')' | ']' | '}' | '"' | '\'' | '`') {
+                        typed.push(c);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            });
+        });
+        if !enter && typed.is_empty() {
+            return;
+        }
+
+        let Some(doc) = self.open.get_mut(active) else {
+            return;
+        };
+        let mut pending = self.pending_caret.take();
+        let mut text = std::mem::take(&mut doc.text);
+        caret = caret.min(text.chars().count());
+        if enter {
+            let chars: Vec<char> = text.chars().collect();
+            let line_start = chars[..caret]
+                .iter()
+                .rposition(|c| *c == '\n')
+                .map(|at| at + 1)
+                .unwrap_or(0);
+            let line: String = chars[line_start..caret].iter().collect();
+            let indent = editing::auto_indent(&line, tab_size, use_spaces);
+            let insert = format!("\n{indent}");
+            let mut new = String::with_capacity(text.len() + insert.len());
+            new.extend(chars[..caret].iter());
+            new.push_str(&insert);
+            new.extend(chars[caret..].iter());
+            text = new;
+            caret += insert.chars().count();
+            pending = Some(caret);
+        }
+        for c in typed {
+            let chars: Vec<char> = text.chars().collect();
+            caret = caret.min(chars.len());
+            let line_start = chars[..caret]
+                .iter()
+                .rposition(|ch| *ch == '\n')
+                .map(|at| at + 1)
+                .unwrap_or(0);
+            let line_prefix: String = chars[line_start..caret].iter().collect();
+            let at_line_start = line_prefix.chars().all(|ch| ch == ' ' || ch == '\t');
+            match c {
+                ')' | ']' | '}' => {
+                    if chars.get(caret) == Some(&c) {
+                        // Type over the closer the editor inserted earlier.
+                        caret += 1;
+                        pending = Some(caret);
+                        continue;
+                    }
+                    if c == '}' && at_line_start && !line_prefix.is_empty() {
+                        let dedented = editing::dedent(&line_prefix, tab_size, use_spaces);
+                        let insert = format!("{dedented}}}");
+                        let mut new = String::with_capacity(text.len() + insert.len());
+                        new.extend(chars[..line_start].iter());
+                        new.push_str(&insert);
+                        new.extend(chars[caret..].iter());
+                        text = new;
+                        caret = line_start + dedented.chars().count() + 1;
+                        pending = Some(caret);
+                        continue;
+                    }
+                    let mut new = String::with_capacity(text.len() + 1);
+                    new.extend(chars[..caret].iter());
+                    new.push(c);
+                    new.extend(chars[caret..].iter());
+                    text = new;
+                    caret += 1;
+                    pending = Some(caret);
+                }
+                _ => {
+                    let closes = editing::closing_for(c)
+                        .filter(|_| editing::should_auto_close(&text, caret, c));
+                    let mut new = String::with_capacity(text.len() + 2);
+                    new.extend(chars[..caret].iter());
+                    new.push(c);
+                    if let Some(close) = closes {
+                        new.push(close);
+                    }
+                    new.extend(chars[caret..].iter());
+                    text = new;
+                    caret += 1;
+                    pending = Some(caret);
+                }
+            }
+        }
+        doc.text = text;
+        doc.dirty = true;
+        doc.sync_from_editor();
+        self.needs_job = true;
+        self.pending_caret = pending;
+        self.caret_char = caret;
+    }
+
+    fn apply_completion(&mut self, index: usize) {
+        let Some(state) = self.completion.take() else {
+            return;
+        };
+        let Some(item) = state.items.get(index).cloned() else {
+            return;
+        };
+        let caret = self.caret_char;
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let (text, at) = completion::apply(&doc.text, caret, &item);
+        doc.text = text;
+        doc.dirty = true;
+        doc.sync_from_editor();
+        self.needs_job = true;
+        self.pending_caret = Some(at);
+        self.caret_char = at;
+        self.completion_suppressed = true;
+        self.status = format!("Inserted {}", item.label);
+    }
+
+    fn refresh_completion(&mut self, ctx: &egui::Context) {
+        if self.completion_suppressed {
+            self.completion_suppressed = false;
+            self.text_changed = false;
+            return;
+        }
+        if !self.text_changed && !self.completion_forced {
+            return;
+        }
+        self.text_changed = false;
+        let forced = std::mem::take(&mut self.completion_forced);
+        let focused = ctx.memory(|memory| memory.has_focus(editor_widget_id(self.active)));
+        if !focused {
+            self.completion = None;
+            return;
+        }
+        let caret = self.caret_char;
+        let Some(doc) = self.open.get(self.active) else {
+            return;
+        };
+        let (_, prefix) = completion::prefix_at(&doc.text, caret);
+        let typed = doc.text.chars().nth(caret.saturating_sub(1));
+        let triggered = typed.map(completion::triggers_on).unwrap_or(false);
+        if !forced && (!triggered || prefix.chars().count() < 2) {
+            self.completion = None;
+            return;
+        }
+        let items = completion::suggest(
+            &doc.text,
+            caret,
+            &doc.language,
+            doc.highlighter.keywords(),
+            doc.highlighter.types(),
+            40,
+        );
+        if items.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let selected = self
+            .completion
+            .as_ref()
+            .map(|state| state.selected.min(items.len() - 1))
+            .unwrap_or(0);
+        self.completion = Some(CompletionState { items, selected });
+    }
+
+    /// The suggestion list, anchored under the caret.
+    fn completion_popup(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.completion.as_ref() else {
+            return;
+        };
+        if state.items.is_empty() {
+            return;
+        }
+        let Some(caret) = self.caret_screen else {
+            return;
+        };
+        let colors = self.colors;
+        let screen = ctx.content_rect();
+        let row = 22.0;
+        let width = 320.0_f32.min(screen.width() - 16.0);
+        let shown = state.items.len().min(12);
+        let height = shown as f32 * row + 8.0;
+        let mut pos = egui::pos2(caret.left(), caret.bottom() + 2.0);
+        if pos.y + height > screen.bottom() - 8.0 {
+            pos.y = (caret.top() - height - 2.0).max(screen.top() + 8.0);
+        }
+        pos.x = pos.x.clamp(
+            screen.left() + 8.0,
+            (screen.right() - width - 8.0).max(screen.left() + 8.0),
+        );
+        let mut clicked = None;
+        egui::Area::new(egui::Id::new("completion-popup"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(colors.side_bar)
+                    .stroke(egui::Stroke::new(1.0_f32, colors.border))
+                    .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            let line_count = doc.buffer.line_count();
-                            let mut numbers = String::with_capacity(line_count as usize * 4);
-                            for line in 1..=line_count {
-                                numbers.push_str(&format!("{line:>5}\n"));
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (index, item) in state.items.iter().take(12).enumerate() {
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(width, row), egui::Sense::click());
+                            if index == state.selected {
+                                ui.painter().rect_filled(rect, 2.0, colors.active);
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(rect, 2.0, colors.hover);
                             }
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(numbers)
-                                        .monospace()
-                                        .size(font_size)
-                                        .color(parse_color(&theme.gutter).unwrap_or(Color32::GRAY)),
-                                )
-                                .selectable(false),
+                            let badge = egui::Rect::from_min_size(
+                                egui::pos2(rect.left() + 4.0, rect.center().y - 7.0),
+                                egui::vec2(22.0, 14.0),
                             );
-                            let output = egui::TextEdit::multiline(text)
-                                .font(egui::FontId::monospace(font_size))
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(30)
-                                .min_size(egui::vec2(0.0, editor_height))
-                                .lock_focus(true)
-                                .layouter(&mut layouter)
-                                .show(ui);
-                            if let Some(range) = output.cursor_range {
-                                let char_index = range.primary.index;
-                                let byte = text
-                                    .char_indices()
-                                    .nth(char_index)
-                                    .map(|(b, _)| b)
-                                    .unwrap_or(text.len());
-                                self.cursor = doc.buffer.position_at(byte);
+                            ui.painter()
+                                .rect_filled(badge, 3.0, kind_color(item.kind, colors));
+                            ui.painter().text(
+                                badge.center(),
+                                egui::Align2::CENTER_CENTER,
+                                item.kind.badge(),
+                                egui::FontId::proportional(9.5),
+                                colors.editor,
+                            );
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &item.label,
+                                egui::FontId::proportional(12.5),
+                                colors.text,
+                            );
+                            ui.painter().text(
+                                egui::pos2(rect.right() - 8.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                &item.detail,
+                                egui::FontId::proportional(10.5),
+                                colors.muted,
+                            );
+                            if response.clicked() {
+                                clicked = Some(index);
                             }
-                            if output.response.changed() {
-                                self.needs_job = true;
+                        }
+                    });
+            });
+        if let Some(index) = clicked {
+            self.pending_accept = Some(index);
+        }
+    }
+
+    /// The find and replace bar, floating over the top of the editor.
+    fn find_bar(&mut self, ctx: &egui::Context) {
+        let colors = self.colors;
+        let screen = ctx.content_rect();
+        let width = 400.0_f32.min(screen.width() - 24.0);
+        egui::Area::new(egui::Id::new("find-bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                screen.right() - width - 24.0,
+                screen.top() + 44.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(colors.side_bar)
+                    .stroke(egui::Stroke::new(1.0_f32, colors.border))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.horizontal(|ui| {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.find.query)
+                                    .desired_width(150.0)
+                                    .hint_text("Find"),
+                            );
+                            if self.find.focus {
+                                response.request_focus();
+                                self.find.focus = false;
+                            }
+                            if response.changed() {
+                                self.update_find_matches();
+                            }
+                            let position = if self.find.matches.is_empty() {
+                                "0 of 0".to_string()
+                            } else {
+                                format!("{} of {}", self.find.current + 1, self.find.matches.len())
+                            };
+                            ui.label(egui::RichText::new(position).size(11.0).color(colors.muted));
+                            if ui.button("↑").clicked() {
+                                self.find_step(-1);
+                            }
+                            if ui.button("↓").clicked() {
+                                self.find_step(1);
+                            }
+                            if ui.button("✕").clicked() {
+                                self.find.open = false;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.find.replace)
+                                    .desired_width(150.0)
+                                    .hint_text("Replace"),
+                            );
+                            if ui.button("Replace").clicked() {
+                                self.replace_current();
+                            }
+                            if ui.button("All").clicked() {
+                                self.replace_all();
                             }
                         });
                     });
-                doc.sync_from_editor();
-                if doc.dirty {
-                    self.tabs.mark_dirty(&doc.uri, true);
-                }
-                if self.needs_job {
-                    doc.rehighlight();
-                    doc.rebuild_job(&theme, font_size);
-                    self.needs_job = false;
-                }
             });
+    }
+
+    fn update_find_matches(&mut self) {
+        self.find.matches.clear();
+        self.find.current = 0;
+        let query = self.find.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        if let Some(doc) = self.open.get(self.active) {
+            let mut from = 0;
+            while let Some(relative) = doc.text[from..].find(&query) {
+                let at = from + relative;
+                self.find.matches.push(at);
+                from = at + query.len().max(1);
+                if self.find.matches.len() > 10_000 {
+                    break;
+                }
+            }
+        }
+        if !self.find.matches.is_empty() {
+            self.find_step(1);
+        }
+    }
+
+    fn find_step(&mut self, delta: i32) {
+        if self.find.matches.is_empty() {
+            return;
+        }
+        let count = self.find.matches.len() as i32;
+        self.find.current = ((self.find.current as i32 + delta).rem_euclid(count)) as usize;
+        let at = self.find.matches[self.find.current];
+        if let Some(doc) = self.open.get(self.active) {
+            let char_index = doc.text[..at].chars().count();
+            self.pending_caret = Some(char_index);
+            self.caret_char = char_index;
+        }
+    }
+
+    fn find_at(&self) -> usize {
+        self.find
+            .matches
+            .get(self.find.current)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn replace_current(&mut self) {
+        let query = self.find.query.clone();
+        let with = self.find.replace.clone();
+        if query.is_empty() {
+            return;
+        }
+        let at = self.find_at();
+        let mut replaced = false;
+        if let Some(doc) = self.open.get_mut(self.active) {
+            if let Some(found) = doc.text[at..].find(&query).map(|relative| at + relative) {
+                let mut text = doc.text.clone();
+                text.replace_range(found..found + query.len(), &with);
+                doc.text = text;
+                doc.dirty = true;
+                doc.sync_from_editor();
+                replaced = true;
+            }
+        }
+        if replaced {
+            self.needs_job = true;
+            self.update_find_matches();
+        }
+    }
+
+    fn replace_all(&mut self) {
+        let query = self.find.query.clone();
+        let with = self.find.replace.clone();
+        if query.is_empty() {
+            return;
+        }
+        let mut count = 0;
+        if let Some(doc) = self.open.get_mut(self.active) {
+            count = doc.text.matches(&query).count();
+            doc.text = doc.text.replace(&query, &with);
+            doc.dirty = true;
+            doc.sync_from_editor();
+        }
+        if count > 0 {
+            self.needs_job = true;
+            self.notify(format!("Replaced {count} occurrences"));
+        }
+        self.update_find_matches();
+    }
+
+    /// Show a short message in the corner and in the status bar.
+    fn notify(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.status = text.clone();
+        self.output.push(text.clone());
+        if self.output.len() > 500 {
+            self.output.remove(0);
+        }
+        self.toast = Some(Toast {
+            text,
+            born: std::time::Instant::now(),
+        });
+    }
+
+    /// Show two editors side by side.
+    fn toggle_split(&mut self) {
+        if self.open.len() < 2 {
+            self.notify("Open a second file to split the editor");
+            return;
+        }
+        self.split = !self.split;
+        if self.split {
+            self.split_doc = (self.active + 1) % self.open.len();
+            self.notify("Split editor");
+        } else {
+            self.notify("Single editor");
+        }
+    }
+
+    /// The corner message, for two and a half seconds.
+    fn toast_window(&mut self, ctx: &egui::Context) {
+        let Some(toast) = self.toast.as_ref() else {
+            return;
+        };
+        if toast.born.elapsed().as_secs_f32() > 2.5 {
+            self.toast = None;
+            return;
+        }
+        let colors = self.colors;
+        let screen = ctx.content_rect();
+        let text = toast.text.clone();
+        egui::Area::new(egui::Id::new("toast"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(screen.right() - 332.0, screen.bottom() - 96.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(colors.side_bar)
+                    .stroke(egui::Stroke::new(1.0_f32, colors.border))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(300.0);
+                        ui.label(egui::RichText::new(text).size(12.0).color(colors.text));
+                    });
+            });
+    }
+
+    /// Re-run the cheap diagnostics when the document changed.
+    fn refresh_problems(&mut self) {
+        let Some(doc) = self.open.get(self.active) else {
+            self.problems.clear();
+            return;
+        };
+        let key = (doc.text.len(), doc.buffer.version());
+        if key == self.problems_key {
+            return;
+        }
+        self.problems_key = key;
+        let raw: Vec<String> = doc.text.split('\n').map(|line| line.to_string()).collect();
+        let code = editing::code_only(&doc.tokens);
+        self.problems = editing::problems(&code, &raw);
     }
 
     /// The welcome tab: VS Code's start page, rebranded.
@@ -2391,6 +3523,9 @@ impl EditorApp {
             );
             save_settings(&self.settings);
         }
+        if let Some(path) = self.pending_recent.take() {
+            self.open_path(&path);
+        }
         if let Some(action) = action {
             self.menu_action(action);
         }
@@ -2412,7 +3547,7 @@ impl EditorApp {
         }
         ui.add_space(22.0);
         section(ui, "Recent", colors);
-        if self.open.is_empty() {
+        if self.open.is_empty() && self.recent.is_empty() {
             ui.label(
                 egui::RichText::new("You have no recently opened files.")
                     .size(12.0)
@@ -2423,6 +3558,22 @@ impl EditorApp {
         for (index, doc) in self.open.iter().enumerate() {
             if start_link(ui, &doc.title(), colors) {
                 open = Some(index);
+            }
+        }
+        let recent: Vec<PathBuf> = self
+            .recent
+            .iter()
+            .filter(|path| !self.open.iter().any(|doc| &doc.path == *path))
+            .take(6)
+            .cloned()
+            .collect();
+        for path in recent {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            if start_link(ui, &name, colors) {
+                self.pending_recent = Some(path.clone());
             }
         }
         if let Some(index) = open {
@@ -2570,11 +3721,12 @@ impl EditorApp {
             PaletteMode::Commands => "Command Palette",
             PaletteMode::Files => "Go to File",
             PaletteMode::GotoLine => "Go to Line",
+            PaletteMode::Language => "Change Language Mode",
         })
         .collapsible(false)
         .resizable(true)
-        .default_width(560.0)
-        .anchor(egui::Align2::CENTER_TOP, [0.0, 80.0])
+        .default_width(600.0)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 8.0])
         .show(ctx, |ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut palette.query)
@@ -2585,7 +3737,30 @@ impl EditorApp {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
+            let query = palette.query.to_lowercase();
+            let matches: Vec<(String, String)> = palette
+                .items
+                .iter()
+                .filter(|(id, label)| {
+                    query.is_empty()
+                        || label.to_lowercase().contains(&query)
+                        || id.to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect();
+            if response.changed() {
+                palette.selected = 0;
+            }
+            let last = matches.len().saturating_sub(1);
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                palette.selected = (palette.selected + 1).min(last);
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                palette.selected = palette.selected.saturating_sub(1);
+            }
+            palette.selected = palette.selected.min(last);
             ui.separator();
+            let mut chosen = None;
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
@@ -2597,32 +3772,34 @@ impl EditorApp {
                         }
                         return;
                     }
-                    let query = palette.query.to_lowercase();
-                    let mut chosen = None;
-                    for (id, label) in palette.items.iter().filter(|(id, label)| {
-                        query.is_empty()
-                            || label.to_lowercase().contains(&query)
-                            || id.to_lowercase().contains(&query)
-                    }) {
-                        if ui.selectable_label(false, label).clicked() {
+                    for (index, (id, label)) in matches.iter().enumerate() {
+                        if ui
+                            .selectable_label(index == palette.selected, label)
+                            .clicked()
+                        {
                             chosen = Some(id.clone());
                         }
                     }
-                    if let Some(id) = chosen {
-                        match palette.mode {
-                            PaletteMode::Commands => self.run_command(&id),
-                            PaletteMode::Files => self.open_path(Path::new(&id)),
-                            PaletteMode::GotoLine => {}
-                        }
-                        close = true;
+                    if matches.is_empty() {
+                        ui.label(egui::RichText::new("No matching results").color(self.colors.muted));
                     }
                 });
+            if let Some(id) = chosen {
+                match palette.mode {
+                    PaletteMode::Commands => self.run_command(&id),
+                    PaletteMode::Files => self.open_path(Path::new(&id)),
+                    PaletteMode::Language => self.set_language(&id),
+                    PaletteMode::GotoLine => {}
+                }
+                close = true;
+            }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                if let Some((id, _)) = palette.items.first() {
+                if let Some((id, _)) = matches.get(palette.selected).or_else(|| matches.first()) {
                     let id = id.clone();
                     match palette.mode {
                         PaletteMode::Commands => self.run_command(&id),
                         PaletteMode::Files => self.open_path(Path::new(&id)),
+                        PaletteMode::Language => self.set_language(&id),
                         PaletteMode::GotoLine => {
                             let line: u32 = palette.query.parse().unwrap_or(1);
                             self.goto_line(line);
@@ -2637,6 +3814,53 @@ impl EditorApp {
         }
     }
 
+    /// Re-highlight the active document as another language.
+    fn set_language(&mut self, id: &str) {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        if let Some(language) = ascode_syntax::language_for_id_str(id) {
+            doc.highlighter = Highlighter::new(language);
+            doc.language = id.to_string();
+            doc.rehighlight();
+            self.needs_job = true;
+            let label = doc.language.clone();
+            self.notify(format!("Language mode: {label}"));
+        }
+    }
+
+    /// Flip the document between LF and CRLF, like clicking the status bar.
+    fn toggle_eol(&mut self) {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let crlf = doc.text.contains("\r\n");
+        if crlf {
+            doc.text = doc.text.replace("\r\n", "\n");
+        } else {
+            doc.text = doc.text.replace('\n', "\r\n");
+        }
+        doc.dirty = true;
+        doc.sync_from_editor();
+        self.needs_job = true;
+        let label = if crlf { "LF" } else { "CRLF" };
+        self.notify(format!("Line endings: {label}"));
+    }
+
+    /// Step the tab size through 2, 4 and 8 and remember it.
+    fn cycle_indent(&mut self) {
+        let current = self.settings.tab_size();
+        let next = match current {
+            2 => 4,
+            4 => 8,
+            _ => 2,
+        };
+        self.settings
+            .set("editor.tabSize", serde_json::Value::from(next as i64));
+        save_settings(&self.settings);
+        self.notify(format!("Tab size: {next}"));
+    }
+
     fn goto_line(&mut self, line: u32) {
         if let Some(doc) = self.open.get_mut(self.active) {
             let target = Position::new(line.saturating_sub(1), 0);
@@ -2648,6 +3872,25 @@ impl EditorApp {
 }
 
 // ------------------------------------------------------------------ helpers
+
+/// Stable widget id per editor pane, so the caret can be placed from code.
+fn editor_widget_id(index: usize) -> egui::Id {
+    egui::Id::new(("ascode-editor", index))
+}
+
+/// The colour of a suggestion's badge, following VS Code's icon colours.
+fn kind_color(kind: completion::Kind, colors: chrome::Colors) -> Color32 {
+    match kind {
+        completion::Kind::Keyword => Color32::from_rgb(0xC5, 0x86, 0xC0),
+        completion::Kind::Type => Color32::from_rgb(0x4E, 0xC9, 0xB0),
+        completion::Kind::Function => Color32::from_rgb(0xDC, 0xDC, 0xAA),
+        completion::Kind::Variable => Color32::from_rgb(0x9C, 0xDC, 0xFE),
+        completion::Kind::Constant => Color32::from_rgb(0x4F, 0xC1, 0xFF),
+        completion::Kind::Module => Color32::from_rgb(0xC5, 0x86, 0xC0),
+        completion::Kind::Snippet => Color32::from_rgb(0xF9, 0x77, 0x9F),
+        completion::Kind::Text => colors.muted,
+    }
+}
 
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> bool {
     // Drawn by hand: a button centres its label and lets the shortcut run past
@@ -2803,6 +4046,7 @@ impl eframe::App for EditorApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         self.handle_shortcuts(ctx);
+        self.editor_keys(ctx);
         self.title_bar(ctx);
         self.status_bar(ctx);
         self.activity_bar(ctx);
@@ -2813,11 +4057,29 @@ impl eframe::App for EditorApp {
         self.editor(ctx);
         self.palette_window(ctx);
         self.browser_window(ctx);
+        self.refresh_completion(ctx);
+        self.toast_window(ctx);
+        self.refresh_problems();
         if self.panel_tab == PanelTab::Terminal && self.panel {
             self.poll_terminal();
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
+}
+
+/// The files the welcome page offers, restored from settings.
+fn load_recent(settings: &Settings) -> Vec<PathBuf> {
+    settings
+        .get("workbench.recentFiles")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(PathBuf::from))
+                .filter(|path| path.exists())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Workspace root: `ASCODE_DATA_DIR` when the platform sets one (Android),
@@ -2931,34 +4193,56 @@ fn tree_node(
     depth: usize,
     to_open: &mut Option<PathBuf>,
     active: &Option<PathBuf>,
+    context: &mut Option<PathBuf>,
 ) {
     if entry.is_dir {
         if depth == 0 {
             for child in &entry.children {
-                tree_node(ui, child, depth + 1, to_open, active);
+                tree_node(ui, child, depth + 1, to_open, active, context);
             }
             return;
         }
-        egui::CollapsingHeader::new(format!("📁 {}", entry.name))
-            .default_open(depth < 2)
-            .show(ui, |ui| {
-                for child in &entry.children {
-                    tree_node(ui, child, depth + 1, to_open, active);
-                }
-            });
+        let header = egui::CollapsingHeader::new(format!("📁 {}", entry.name))
+            .id_salt(&entry.path)
+            .default_open(depth < 2);
+        let response = header.show(ui, |ui| {
+            for child in &entry.children {
+                tree_node(ui, child, depth + 1, to_open, active, context);
+            }
+        });
+        if response.header_response.secondary_clicked() {
+            *context = Some(entry.path.clone());
+        }
     } else {
         let selected = active.as_ref() == Some(&entry.path);
-        let icon = if entry.name.ends_with(".rs") {
-            "🦀"
-        } else {
-            "📄"
-        };
-        if ui
-            .selectable_label(selected, format!("{icon} {}", entry.name))
-            .clicked()
-        {
+        let icon = file_icon(&entry.name);
+        let response = ui
+            .selectable_label(selected, format!("{icon} {}", entry.name));
+        if response.clicked() {
             *to_open = Some(entry.path.clone());
         }
+        if response.secondary_clicked() {
+            *context = Some(entry.path.clone());
+        }
+    }
+}
+
+/// A glyph per file kind, so the tree reads at a glance like VS Code's.
+fn file_icon(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => "🦀",
+        "md" => "📘",
+        "json" | "jsonc" => "🔧",
+        "toml" => "⚙",
+        "py" => "🐍",
+        "ts" | "tsx" | "js" | "jsx" => "🟨",
+        "html" => "🌐",
+        "css" | "scss" => "🎨",
+        "sh" | "bash" => "💻",
+        "png" | "jpg" | "jpeg" | "svg" | "webp" => "🖼",
+        "lock" => "🔒",
+        _ => "📄",
     }
 }
 
@@ -3004,7 +4288,7 @@ mod tests {
     #[test]
     fn highlight_job_matches_text() {
         let mut doc = OpenDocument::new(Path::new("test.rs"), "let x = 1;\nfn main() {}\n");
-        doc.rebuild_job(&Theme::dark(), 14.0);
+        doc.rebuild_job(&Theme::dark(), 14.0, f32::INFINITY);
         assert_eq!(doc.highlight_job.text, doc.text);
     }
 

@@ -35,6 +35,23 @@ impl LanguageId {
         }
     }
 
+    /// The name shown in the status bar and the language picker.
+    pub fn display(self) -> &'static str {
+        match self {
+            LanguageId::Rust => "Rust",
+            LanguageId::TypeScript => "TypeScript",
+            LanguageId::JavaScript => "JavaScript",
+            LanguageId::Json => "JSON",
+            LanguageId::Toml => "TOML",
+            LanguageId::Python => "Python",
+            LanguageId::Markdown => "Markdown",
+            LanguageId::Html => "HTML",
+            LanguageId::Css => "CSS",
+            LanguageId::Shell => "Shell Script",
+            LanguageId::PlainText => "Plain Text",
+        }
+    }
+
     pub fn from_name(name: &str) -> Option<LanguageId> {
         Some(match name.to_ascii_lowercase().as_str() {
             "rust" | "rs" => LanguageId::Rust,
@@ -51,6 +68,23 @@ impl LanguageId {
             _ => return None,
         })
     }
+}
+
+/// Every language the picker can choose, in menu order.
+pub fn all_language_ids() -> Vec<LanguageId> {
+    vec![
+        LanguageId::Rust,
+        LanguageId::TypeScript,
+        LanguageId::JavaScript,
+        LanguageId::Json,
+        LanguageId::Toml,
+        LanguageId::Python,
+        LanguageId::Markdown,
+        LanguageId::Html,
+        LanguageId::Css,
+        LanguageId::Shell,
+        LanguageId::PlainText,
+    ]
 }
 
 pub fn language_for_path(path: &str) -> Box<dyn Language> {
@@ -329,6 +363,14 @@ impl Language for SyntaxLanguage {
         self.spec.id
     }
 
+    fn keywords(&self) -> &'static [&'static str] {
+        self.spec.keywords
+    }
+
+    fn types(&self) -> &'static [&'static str] {
+        self.spec.types
+    }
+
     fn line_comment(&self) -> &'static str {
         self.spec.line_comment
     }
@@ -567,6 +609,14 @@ struct JsonHighlighter(SyntaxLanguage);
 impl Language for JsonHighlighter {
     fn id(&self) -> LanguageId {
         LanguageId::Json
+    }
+
+    fn keywords(&self) -> &'static [&'static str] {
+        self.0.keywords()
+    }
+
+    fn types(&self) -> &'static [&'static str] {
+        self.0.types()
     }
 
     fn line_comment(&self) -> &'static str {

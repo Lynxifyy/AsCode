@@ -28,6 +28,7 @@ pub enum Icon {
     Error,
     Warning,
     Feedback,
+    Refresh,
 }
 
 struct Pen<'a> {
@@ -229,6 +230,25 @@ pub fn paint(painter: &eframe::egui::Painter, rect: Rect, icon: Icon, color: Col
             pen.dot(5.8, 6.6, 0.85);
             pen.dot(10.2, 6.6, 0.85);
             pen.path(&[(5.4, 9.6), (8.0, 11.6), (10.6, 9.6)], false);
+        }
+        Icon::Refresh => {
+            // Three quarters of a circle plus an arrowhead, the usual glyph.
+            pen.path(
+                &[
+                    (13.0, 8.0),
+                    (12.6, 5.4),
+                    (11.2, 3.6),
+                    (8.8, 2.6),
+                    (6.2, 3.0),
+                    (4.0, 4.6),
+                    (2.9, 7.0),
+                    (3.1, 9.6),
+                    (4.8, 11.8),
+                    (7.2, 12.9),
+                ],
+                false,
+            );
+            pen.path(&[(13.0, 8.0), (13.0, 4.6), (9.8, 5.2)], false);
         }
     }
 }

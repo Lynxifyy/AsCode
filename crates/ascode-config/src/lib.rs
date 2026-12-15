@@ -205,7 +205,16 @@ impl Settings {
     }
 
     pub fn to_pretty_string(&self) -> String {
-        serde_json::to_string_pretty(&self.values).unwrap_or_else(|_| "{}".into())
+        let pretty = serde_json::to_string_pretty(&self.values).unwrap_or_else(|_| "{}".into());
+        // VS Code indents settings.json by four spaces; serde uses two.
+        pretty
+            .lines()
+            .map(|line| {
+                let depth = line.len() - line.trim_start_matches(' ').len();
+                format!("{}{}", " ".repeat(depth * 2), &line[depth..])
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Deep-merge `overlay` on top of a copy of `self`.
