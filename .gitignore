@@ -21,3 +21,7 @@
 
 # Agent workspace state
 .openhands/
+
+# Local agent workspace state
+.agents/
+nohup.out

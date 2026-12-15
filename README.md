@@ -30,17 +30,21 @@ cargo run -p ascode-gui       # desktop workbench
 cargo run -p ascode-cli -- info README.md
 ```
 
-Android (needs the NDK):
+Android needs the NDK plus `cargo-ndk`; `scripts/build-apk.sh` does the whole
+build without Gradle (aapt2, zip, zipalign, apksigner) and writes
+`target/android/ascode-debug.apk`:
 
 ```bash
-cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p ascode-android
-cd android && gradle assembleDebug
+export ANDROID_HOME=/path/to/sdk ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+./scripts/build-apk.sh
+adb install -r target/android/ascode-debug.apk
+adb shell am start -n dev.ascode/android.app.NativeActivity
 ```
 
-The APK has no Java or Kotlin code: `android.app.NativeActivity` loads
-`libascode_android.so`, and the same `EditorApp` that runs on the desktop runs
-on the phone, including touch scrolling and the soft keyboard. CI builds it on
-every push that touches the crates (`.github/workflows/android.yml`) and
+The Gradle project under `android/` still works if you prefer it. The APK has no
+Java or Kotlin code: `android.app.NativeActivity` loads `libascode_android.so`,
+and the same `EditorApp` that runs on the desktop runs on the tablet. CI builds it
+on every push that touches the crates (`.github/workflows/android.yml`) and
 uploads `AsCode-debug-apk`; the artifact contains `lib/arm64-v8a` and
 `lib/x86_64` builds of the workbench and a 1 KB stub dex with no app code.
 
@@ -52,6 +56,24 @@ Gradle files, the repository currently measures 100% Rust. `cargo xtask parity`
 reports how much of the upstream `microsoft/vscode` tree the Rust crates
 replace; see [docs/parity.md](docs/parity.md) for the feature matrix and
 [PLAN.md](PLAN.md) for the porting plan.
+
+## On a tablet
+
+Verified end to end on a Pixel Tablet AVD (2560x1600, Android 15, x86_64) with
+`adb`: the activity launches into immersive fullscreen, the explorer opens files
+from the app's private workspace, tap-to-type raises the soft keyboard, and
+`Save` writes to disk (`run-as dev.ascode cat files/src/main.rs`). The command
+palette filters, workspace search returns live hits, and the terminal panel runs
+`ls` in a real shell.
+
+Two Android details the workbench handles itself, because winit reports neither:
+
+* **System bars.** The activity hides the taskbar and navigation bar through
+  `WindowInsetsController`, so the status bar is not covered.
+* **Soft keyboard.** The window uses `adjustNothing`, so it never resizes under
+  the IME (which would squash the layout). The IME inset is read with JNI and
+  reserved as a bottom panel, keeping the status bar and editor above the
+  keyboard.
 
 ## Provenance
 

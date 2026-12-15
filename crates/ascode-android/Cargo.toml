@@ -19,3 +19,5 @@ log = "0.4"
 android_logger = "0.14"
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
 winit = "0.30"
+jni = "0.21"
+ndk-context = "0.1"

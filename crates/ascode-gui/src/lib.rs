@@ -38,6 +38,50 @@ enum PaletteMode {
     GotoLine,
 }
 
+/// In-app file browser. Android has no OS file dialog and scoped storage
+/// blocks arbitrary paths, so navigation happens inside the workspace root.
+struct Browser {
+    dir: PathBuf,
+    entries: Vec<(PathBuf, String, bool)>,
+    new_name: String,
+    focus_new: bool,
+}
+
+impl Browser {
+    fn open(dir: PathBuf) -> Self {
+        let mut browser = Browser {
+            dir,
+            entries: Vec::new(),
+            new_name: String::new(),
+            focus_new: false,
+        };
+        browser.refresh();
+        browser
+    }
+
+    fn refresh(&mut self) {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        if let Ok(read) = std::fs::read_dir(&self.dir) {
+            for entry in read.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push((path, name, true));
+                } else {
+                    files.push((path, name, false));
+                }
+            }
+        }
+        dirs.sort_by_key(|e| e.1.to_lowercase());
+        files.sort_by_key(|e| e.1.to_lowercase());
+        self.entries = dirs.into_iter().chain(files).collect();
+    }
+}
+
 struct OpenDocument {
     path: PathBuf,
     uri: String,
@@ -160,6 +204,92 @@ fn parse_color(hex: &str) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
+/// Soft-keyboard height in pixels.
+///
+/// The window keeps its full size while the keyboard is up (`adjustNothing`),
+/// so the workbench has to reserve the covered strip itself. winit does not
+/// report IME insets on Android, so they are read straight from the activity.
+#[cfg(target_os = "android")]
+pub mod android_ime {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static IME_PX: AtomicU32 = AtomicU32::new(0);
+    static LAST_POLL: Mutex<Option<Instant>> = Mutex::new(None);
+
+    pub fn set_activity(pointer: *mut c_void) {
+        ACTIVITY.store(pointer, Ordering::Relaxed);
+    }
+
+    fn query() -> u32 {
+        let activity = ACTIVITY.load(Ordering::Relaxed);
+        if activity.is_null() {
+            return 0;
+        }
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) })
+        else {
+            return 0;
+        };
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return 0;
+        };
+        let activity = unsafe { jni::objects::JObject::from_raw(activity.cast()) };
+        let result = (|| -> jni::errors::Result<i32> {
+            let window = env
+                .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
+                .l()?;
+            let decor = env
+                .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+                .l()?;
+            let insets = env
+                .call_method(
+                    &decor,
+                    "getRootWindowInsets",
+                    "()Landroid/view/WindowInsets;",
+                    &[],
+                )?
+                .l()?;
+            if insets.is_null() {
+                return Ok(0);
+            }
+            let ime = env
+                .call_static_method("android/view/WindowInsets$Type", "ime", "()I", &[])?
+                .i()?;
+            let bars = env
+                .call_method(
+                    &insets,
+                    "getInsets",
+                    "(I)Landroid/graphics/Insets;",
+                    &[jni::objects::JValue::Int(ime)],
+                )?
+                .l()?;
+            env.get_field(&bars, "bottom", "I")?.i()
+        })();
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return 0;
+        }
+        result.unwrap_or(0).max(0) as u32
+    }
+
+    pub fn ime_height_px() -> u32 {
+        let mut last = match LAST_POLL.lock() {
+            Ok(last) => last,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let due = last.is_none_or(|at| now.duration_since(at) > Duration::from_millis(120));
+        if due {
+            *last = Some(now);
+            IME_PX.store(query(), Ordering::Relaxed);
+        }
+        IME_PX.load(Ordering::Relaxed)
+    }
+}
+
 pub struct EditorApp {
     settings: Settings,
     theme: Theme,
@@ -171,6 +301,7 @@ pub struct EditorApp {
     open: Vec<OpenDocument>,
     active: usize,
     palette: Option<Palette>,
+    browser: Option<Browser>,
     status: String,
     sidebar: bool,
     panel: bool,
@@ -184,10 +315,19 @@ pub struct EditorApp {
     search_results: Vec<ascode_workspace::SearchMatch>,
     cursor: Position,
     needs_job: bool,
+    focus_search: bool,
+    last_rect: egui::Rect,
 }
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let root = default_root();
+        Self::new_with_root(cc, root)
+    }
+
+    /// Build the workbench rooted at `root`. Android passes the app's private
+    /// data directory because the process working directory is `/`.
+    pub fn new_with_root(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         let settings = load_settings();
         let theme = Theme::by_name(&settings.theme_name());
         let mut style = (*cc.egui_ctx.style()).clone();
@@ -208,7 +348,9 @@ impl EditorApp {
             commands.register(command.clone());
         }
 
-        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if ascode_platform::PlatformKind::current() == ascode_platform::PlatformKind::Android {
+            seed_workspace(&root);
+        }
         let mut app = EditorApp {
             settings,
             theme,
@@ -220,6 +362,7 @@ impl EditorApp {
             open: Vec::new(),
             active: 0,
             palette: None,
+            browser: None,
             status: "Ready".into(),
             sidebar: true,
             panel: false,
@@ -233,6 +376,8 @@ impl EditorApp {
             search_results: Vec::new(),
             cursor: Position::ZERO,
             needs_job: true,
+            focus_search: false,
+            last_rect: egui::Rect::NOTHING,
         };
         app.refresh_tree();
         app.open_welcome();
@@ -244,7 +389,7 @@ impl EditorApp {
         if readme.is_file() {
             self.open_path(&readme);
         } else {
-            self.status = "Open a file with Ctrl+O or the command palette (Ctrl+Shift+P)".into();
+            self.status = "Tap Open or New in the toolbar to start".into();
         }
     }
 
@@ -271,6 +416,12 @@ impl EditorApp {
                 self.active = self.open.len() - 1;
                 self.needs_job = true;
                 self.status = format!("Opened {}", path.display());
+                log::info!(
+                    "opened {} language={} active={}",
+                    path.display(),
+                    self.open[self.active].language,
+                    self.active
+                );
             }
             Err(error) => self.status = format!("Cannot open {}: {error}", path.display()),
         }
@@ -632,6 +783,7 @@ impl EditorApp {
                     .active_doc()
                     .map(|d| (d.language.clone(), d.dirty, d.buffer.cursors().len()))
                     .unwrap_or_default();
+                let compact = ui.available_width() < 760.0;
                 ui.label(format!(
                     "Ln {}, Col {}",
                     self.cursor.line + 1,
@@ -641,8 +793,10 @@ impl EditorApp {
                 ui.label(language);
                 ui.separator();
                 ui.label(if dirty { "Modified" } else { "Saved" });
-                ui.separator();
-                ui.label(format!("{cursors} cursor(s)"));
+                if !compact {
+                    ui.separator();
+                    ui.label(format!("{cursors} cursor(s)"));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(&self.status);
                 });
@@ -670,6 +824,9 @@ impl EditorApp {
                             if tab == PanelTab::Terminal {
                                 self.ensure_terminal();
                             }
+                            if tab == PanelTab::Search {
+                                self.focus_search = true;
+                            }
                         }
                     }
                 });
@@ -682,16 +839,27 @@ impl EditorApp {
                         ui.label(&self.status);
                     }
                     PanelTab::Search => {
+                        let mut run = false;
                         ui.horizontal(|ui| {
                             ui.label("Find:");
-                            ui.text_edit_singleline(&mut self.search_query);
-                            if ui.button("Search").clicked() {
-                                let options = SearchOptions::default();
-                                self.search_results =
-                                    search(&self.root, &self.search_query, &options)
-                                        .unwrap_or_default();
+                            let width = (ui.available_width() - 96.0).max(120.0);
+                            let response = ui.add_sized(
+                                [width, 30.0],
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .hint_text("search the workspace"),
+                            );
+                            if self.focus_search {
+                                response.request_focus();
+                                self.focus_search = false;
                             }
+                            run |= response.changed();
+                            run |= ui.button("Search").clicked();
                         });
+                        if run {
+                            let options = SearchOptions::default();
+                            self.search_results = search(&self.root, &self.search_query, &options)
+                                .unwrap_or_default();
+                        }
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             let mut to_open = None;
                             for result in &self.search_results {
@@ -743,8 +911,29 @@ impl EditorApp {
     fn editor(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.open.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label("No editors open. Ctrl+O to open a file, Ctrl+Shift+P for commands.");
+                ui.vertical_centered(|ui| {
+                    ui.add_space(72.0);
+                    ui.heading("AsCode");
+                    ui.label("A Rust workbench for desktop and Android.");
+                    ui.add_space(12.0);
+                    if ui
+                        .add_sized([220.0, 42.0], egui::Button::new("Open a file"))
+                        .clicked()
+                    {
+                        self.browser = Some(Browser::open(self.root.clone()));
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .add_sized([220.0, 42.0], egui::Button::new("New file"))
+                        .clicked()
+                    {
+                        let mut browser = Browser::open(self.root.clone());
+                        browser.new_name = "untitled.md".into();
+                        browser.focus_new = true;
+                        self.browser = Some(browser);
+                    }
+                    ui.add_space(12.0);
+                    ui.label("Workspace: ".to_string() + &self.root.display().to_string());
                 });
                 return;
             }
@@ -762,6 +951,7 @@ impl EditorApp {
             let mut layouter = move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
                 ui.painter().layout_job(job.clone())
             };
+            let editor_height = ui.available_height();
             egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -784,6 +974,7 @@ impl EditorApp {
                             .font(egui::FontId::monospace(font_size))
                             .desired_width(f32::INFINITY)
                             .desired_rows(30)
+                            .min_size(egui::vec2(0.0, editor_height))
                             .lock_focus(true)
                             .layouter(&mut layouter)
                             .show(ui);
@@ -811,6 +1002,145 @@ impl EditorApp {
                 self.needs_job = false;
             }
         });
+    }
+
+    /// Touch-first toolbar. Android has no F1/F10 and often no hardware
+    /// keyboard, so every essential action needs a visible button.
+    fn toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let height = 34.0;
+                let button = |ui: &mut egui::Ui, width: f32, label: &str| {
+                    ui.add_sized([width, height], egui::Button::new(label))
+                        .clicked()
+                };
+                if button(ui, 64.0, "Menu") {
+                    self.sidebar = !self.sidebar;
+                }
+                if button(ui, 76.0, "Open") {
+                    self.browser = Some(Browser::open(self.root.clone()));
+                }
+                if button(ui, 70.0, "New") {
+                    let mut browser = Browser::open(self.root.clone());
+                    browser.new_name = "untitled.md".into();
+                    browser.focus_new = true;
+                    self.browser = Some(browser);
+                }
+                if button(ui, 70.0, "Save") {
+                    self.save(false);
+                }
+                if button(ui, 76.0, "Cmds") {
+                    self.open_palette(PaletteMode::Commands);
+                }
+                if button(ui, 70.0, "Find") {
+                    self.panel = true;
+                    self.panel_tab = PanelTab::Search;
+                    self.focus_search = true;
+                }
+                if button(ui, 70.0, "Term") {
+                    self.run_command("workbench.action.terminal.toggleTerminal");
+                }
+            });
+        });
+    }
+
+    fn browser_window(&mut self, ctx: &egui::Context) {
+        let Some(mut browser) = self.browser.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut open_file = None;
+        egui::Window::new("Files")
+            .collapsible(false)
+            .resizable(true)
+            .default_size([560.0, 520.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([70.0, 32.0], egui::Button::new("⬆ Up"))
+                        .clicked()
+                    {
+                        if let Some(parent) = browser.dir.parent() {
+                            browser.dir = parent.to_path_buf();
+                            browser.refresh();
+                        }
+                    }
+                    ui.label(browser.dir.display().to_string());
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        if browser.entries.is_empty() {
+                            ui.label("Empty folder");
+                        }
+                        for (path, name, is_dir) in browser.entries.clone() {
+                            let label = if is_dir {
+                                format!("{name}/")
+                            } else {
+                                name.clone()
+                            };
+                            if ui
+                                .add_sized([ui.available_width(), 34.0], egui::Button::new(label))
+                                .clicked()
+                            {
+                                if is_dir {
+                                    browser.dir = path;
+                                    browser.refresh();
+                                } else {
+                                    open_file = Some(path);
+                                }
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 240.0).max(120.0);
+                    let field = ui.add_sized(
+                        [width, 32.0],
+                        egui::TextEdit::singleline(&mut browser.new_name).hint_text("file name"),
+                    );
+                    if browser.focus_new {
+                        field.request_focus();
+                        browser.focus_new = false;
+                    }
+                    if ui
+                        .add_sized([110.0, 32.0], egui::Button::new("Create file"))
+                        .clicked()
+                    {
+                        let name = browser.new_name.trim().to_string();
+                        if !name.is_empty() {
+                            let path = browser.dir.join(&name);
+                            match ascode_platform::write_atomic(&path, b"") {
+                                Ok(()) => open_file = Some(path),
+                                Err(error) => self.status = format!("Create failed: {error}"),
+                            }
+                        }
+                    }
+                    if ui
+                        .add_sized([110.0, 32.0], egui::Button::new("Create dir"))
+                        .clicked()
+                    {
+                        let name = browser.new_name.trim().to_string();
+                        if !name.is_empty() {
+                            let path = browser.dir.join(&name);
+                            match std::fs::create_dir_all(&path) {
+                                Ok(()) => browser.refresh(),
+                                Err(error) => self.status = format!("mkdir failed: {error}"),
+                            }
+                        }
+                    }
+                });
+            });
+        if let Some(path) = open_file {
+            self.open_path(&path);
+            self.refresh_tree();
+            close = true;
+        }
+        if !close {
+            self.browser = Some(browser);
+        }
     }
 
     fn palette_window(&mut self, ctx: &egui::Context) {
@@ -901,18 +1231,73 @@ impl EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let rect = ctx.content_rect();
+        if rect != self.last_rect {
+            self.last_rect = rect;
+            log::info!("content_rect now {rect:?}");
+        }
+        #[cfg(target_os = "android")]
+        {
+            let ime = android_ime::ime_height_px();
+            if ime > 0 {
+                egui::TopBottomPanel::bottom("soft-keyboard")
+                    .exact_height(ime as f32 / ctx.pixels_per_point())
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |_| {});
+            }
+        }
         self.handle_shortcuts(ctx);
+        self.toolbar(ctx);
         self.top_bar(ctx);
         self.status_bar(ctx);
         self.sidebar(ctx);
         self.panel(ctx);
         self.editor(ctx);
         self.palette_window(ctx);
+        self.browser_window(ctx);
         if self.panel_tab == PanelTab::Terminal && self.panel {
             self.poll_terminal();
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
+}
+
+/// Workspace root: `ASCODE_DATA_DIR` when the platform sets one (Android),
+/// otherwise the process working directory.
+fn default_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ASCODE_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// A fresh Android install has no files and no way to create them without a
+/// keyboard, so the workspace starts with a short guide and a sample file.
+fn seed_workspace(root: &Path) {
+    let empty = std::fs::read_dir(root)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true);
+    if !empty {
+        return;
+    }
+    let readme = "# Welcome to AsCode\n\n\
+AsCode is a Rust rebuild of the VS Code workbench. This file is editable: tap\
+ it and the on-screen keyboard appears.\n\n\
+## Getting around\n\n\
+- **Open** browses the workspace folder.\n\
+- **New** creates a file or folder.\n\
+- **Save** writes the current editor to disk.\n\
+- **Cmds** is the command palette (everything is a command).\n\
+- **Find** searches every file in the workspace.\n\
+- **Term** opens a shell in the workspace.\n\n\
+Files live in the app's private folder, so nothing else on the device can\n\
+read or change them.\n";
+    let _ = std::fs::write(root.join("README.md"), readme);
+    let _ = std::fs::create_dir_all(root.join("src"));
+    let _ = std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n    let editor = \"AsCode\";\n    println!(\"hello from {editor}\");\n}\n",
+    );
 }
 
 fn path_to_uri(path: &Path) -> String {

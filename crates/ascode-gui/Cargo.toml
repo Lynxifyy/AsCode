@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 egui = "0.33"
+log = "0.4"
 ascode-text = { path = "../ascode-text" }
 ascode-syntax = { path = "../ascode-syntax" }
 ascode-config = { path = "../ascode-config" }
@@ -29,3 +30,5 @@ eframe = { version = "0.33", default-features = false, features = ["glow", "defa
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+jni = "0.21"
+ndk-context = "0.1"
