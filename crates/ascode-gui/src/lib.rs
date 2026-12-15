@@ -366,18 +366,10 @@ impl EditorApp {
                     doc.rehighlight();
                 }
             }
-            "editor.action.moveLinesUpAction" => {
-                self.line_op(|buffer, cursors| ops::move_lines_up(buffer, cursors))
-            }
-            "editor.action.moveLinesDownAction" => {
-                self.line_op(|buffer, cursors| ops::move_lines_down(buffer, cursors))
-            }
-            "editor.action.copyLinesDownAction" => {
-                self.line_op(|buffer, cursors| ops::duplicate_lines(buffer, cursors))
-            }
-            "editor.action.deleteLines" => {
-                self.line_op(|buffer, cursors| ops::delete_lines(buffer, cursors))
-            }
+            "editor.action.moveLinesUpAction" => self.line_op(ops::move_lines_up),
+            "editor.action.moveLinesDownAction" => self.line_op(ops::move_lines_down),
+            "editor.action.copyLinesDownAction" => self.line_op(ops::duplicate_lines),
+            "editor.action.deleteLines" => self.line_op(ops::delete_lines),
             "editor.action.insertLineAfter" => self.line_op(|buffer, cursors| {
                 let mut set = cursors.clone();
                 set.map_positions(|p| Position::new(p.line, u32::MAX));
@@ -767,8 +759,8 @@ impl EditorApp {
             }
             let job = doc.highlight_job.clone();
             let text = &mut doc.text;
-            let mut layouter = move |ui: &egui::Ui, _string: &str, _wrap: f32| {
-                ui.fonts(|fonts| fonts.layout_job(job.clone()))
+            let mut layouter = move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
+                ui.painter().layout_job(job.clone())
             };
             egui::ScrollArea::both()
                 .auto_shrink([false, false])
@@ -796,7 +788,7 @@ impl EditorApp {
                             .layouter(&mut layouter)
                             .show(ui);
                         if let Some(range) = output.cursor_range {
-                            let char_index = range.primary.ccursor.index;
+                            let char_index = range.primary.index;
                             let byte = text
                                 .char_indices()
                                 .nth(char_index)

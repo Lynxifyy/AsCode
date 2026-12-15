@@ -13,8 +13,7 @@ name = "ascode-gui"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
-egui = "0.29"
+egui = "0.33"
 ascode-text = { path = "../ascode-text" }
 ascode-syntax = { path = "../ascode-syntax" }
 ascode-config = { path = "../ascode-config" }
@@ -24,3 +23,9 @@ ascode-workspace = { path = "../ascode-workspace" }
 ascode-platform = { path = "../ascode-platform" }
 ascode-terminal = { path = "../ascode-terminal" }
 ascode-ui = { path = "../ascode-ui" }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }

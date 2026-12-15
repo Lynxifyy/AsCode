@@ -272,6 +272,12 @@ fn bench() -> i32 {
     0
 }
 
+/// Convenience for embedding: open a file into a buffer with settings applied.
+pub fn load(path: &Path) -> Result<(TextBuffer, PathBuf), String> {
+    let text = ascode_platform::read_text(path).map_err(|e| e.to_string())?;
+    Ok((TextBuffer::new(&text), path.to_path_buf()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,10 +302,4 @@ mod tests {
     fn bench_runs_without_panicking() {
         assert_eq!(run(["bench".to_string()].into_iter()), 0);
     }
-}
-
-/// Convenience for embedding: open a file into a buffer with settings applied.
-pub fn load(path: &Path) -> Result<(TextBuffer, PathBuf), String> {
-    let text = ascode_platform::read_text(path).map_err(|e| e.to_string())?;
-    Ok((TextBuffer::new(&text), path.to_path_buf()))
 }

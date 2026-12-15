@@ -5,8 +5,8 @@ pub use ascode_gui;
 
 #[cfg(target_os = "android")]
 mod android {
-    use eframe::android::AndroidApp;
     use eframe::NativeOptions;
+    use winit::platform::android::activity::AndroidApp;
 
     #[no_mangle]
     fn android_main(app: AndroidApp) {

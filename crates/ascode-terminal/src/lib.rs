@@ -52,7 +52,7 @@ impl Session {
             .unwrap_or_else(|| "/bin/sh".to_string());
         let mut master_fd: RawFd = -1;
         #[allow(clippy::unnecessary_mut_passed)]
-        let mut winsize = libc::winsize {
+        let winsize = libc::winsize {
             ws_row: size.rows,
             ws_col: size.cols,
             ws_xpixel: 0,
@@ -63,7 +63,7 @@ impl Session {
                 &mut master_fd,
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                &mut winsize,
+                &winsize,
             )
         };
         if pid < 0 {
