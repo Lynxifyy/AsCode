@@ -1,0 +1,20 @@
+[package]
+name = "ascode-cli"
+description = "AsCode command-line front end"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[[bin]]
+name = "ascode"
+path = "src/main.rs"
+
+[dependencies]
+ascode-text = { path = "../ascode-text" }
+ascode-syntax = { path = "../ascode-syntax" }
+ascode-config = { path = "../ascode-config" }
+ascode-workspace = { path = "../ascode-workspace" }
+ascode-platform = { path = "../ascode-platform" }

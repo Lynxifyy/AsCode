@@ -1,0 +1,13 @@
+[package]
+name = "ascode-terminal"
+description = "PTY-backed terminal sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[dependencies]
+libc = { workspace = true }
+thiserror = { workspace = true }

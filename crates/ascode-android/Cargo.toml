@@ -1,0 +1,20 @@
+[package]
+name = "ascode-android"
+description = "Android entry point: native activity hosting the AsCode workbench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ascode-gui = { path = "../ascode-gui" }
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+log = "0.4"
+android_logger = "0.14"

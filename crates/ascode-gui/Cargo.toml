@@ -1,0 +1,26 @@
+[package]
+name = "ascode-gui"
+description = "AsCode workbench: desktop window and Android activity built on egui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[[bin]]
+name = "ascode-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.29"
+ascode-text = { path = "../ascode-text" }
+ascode-syntax = { path = "../ascode-syntax" }
+ascode-config = { path = "../ascode-config" }
+ascode-keymap = { path = "../ascode-keymap" }
+ascode-commands = { path = "../ascode-commands" }
+ascode-workspace = { path = "../ascode-workspace" }
+ascode-platform = { path = "../ascode-platform" }
+ascode-terminal = { path = "../ascode-terminal" }
+ascode-ui = { path = "../ascode-ui" }

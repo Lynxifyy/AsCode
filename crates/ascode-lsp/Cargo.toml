@@ -1,0 +1,12 @@
+[package]
+name = "ascode-lsp"
+description = "Language Server Protocol client (JSON-RPC over stdio)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[dependencies]
+serde_json = { workspace = true }

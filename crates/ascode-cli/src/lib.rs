@@ -1,0 +1,305 @@
+//! `ascode` command-line front end: highlighting, search, tree, git status,
+//! document inspection and a buffer benchmark. The GUI build reuses the same
+//! crates; this binary keeps the core usable on servers and in CI.
+
+use std::path::{Path, PathBuf};
+
+use ascode_config::Settings;
+use ascode_syntax::{Highlighter, Theme, TokenKind};
+use ascode_text::{ops, Position, TextBuffer};
+use ascode_workspace::{SearchOptions, TreeOptions};
+
+pub fn run(args: impl Iterator<Item = String>) -> i32 {
+    let args: Vec<String> = args.collect();
+    if args.is_empty() {
+        print_help();
+        return 0;
+    }
+    match args[0].as_str() {
+        "--version" | "-V" | "version" => {
+            println!(
+                "ascode {} ({} {})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            0
+        }
+        "--help" | "-h" | "help" => {
+            print_help();
+            0
+        }
+        "highlight" => match args.get(1) {
+            Some(path) => highlight(Path::new(path)),
+            None => usage("highlight <file>"),
+        },
+        "search" => match (args.get(1), args.get(2)) {
+            (Some(query), root) => search(query, root.map(Path::new).unwrap_or(Path::new("."))),
+            _ => usage("search <query> [path]"),
+        },
+        "tree" => tree(args.get(1).map(Path::new).unwrap_or(Path::new("."))),
+        "status" => status(args.get(1).map(Path::new).unwrap_or(Path::new("."))),
+        "info" => match args.get(1) {
+            Some(path) => info(Path::new(path)),
+            None => usage("info <file>"),
+        },
+        "bench" => bench(),
+        other => {
+            eprintln!("unknown command `{other}`");
+            print_help();
+            2
+        }
+    }
+}
+
+fn usage(line: &str) -> i32 {
+    eprintln!("usage: ascode {line}");
+    2
+}
+
+fn print_help() {
+    println!(
+        "ascode {}\n\n\
+         USAGE:\n  ascode <command> [args]\n\n\
+         COMMANDS:\n  \
+         highlight <file>     print a file with ANSI syntax colours\n  \
+         search <query> [dir] literal search across a tree\n  \
+         tree [dir]           print the file tree\n  \
+         status [dir]         git status summary\n  \
+         info <file>          document statistics\n  \
+         bench                run the buffer benchmark\n  \
+         version              print version",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn read_document(path: &Path) -> Result<String, String> {
+    ascode_platform::read_text(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn highlight(path: &Path) -> i32 {
+    let Ok(text) = read_document(path) else {
+        eprintln!("cannot read {}", path.display());
+        return 1;
+    };
+    let settings = Settings::defaults();
+    let theme = Theme::by_name(&settings.theme_name());
+    let mut highlighter = Highlighter::for_path(&path.to_string_lossy());
+    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    for (index, tokenized) in highlighter.tokenize_all(&lines, 0).iter().enumerate() {
+        print!("\x1b[38;2;{}m", rgb(&theme.style(TokenKind::Plain).color));
+        for token in &tokenized.tokens {
+            let style = theme.style(token.kind);
+            let (r, g, b) = parse_hex(&style.color).unwrap_or((212, 212, 212));
+            print!(
+                "\x1b[38;2;{r};{g};{b}m{}{}",
+                if style.bold { "\x1b[1m" } else { "" },
+                token.text
+            );
+            print!(
+                "\x1b[0m\x1b[38;2;{}m",
+                rgb(&theme.style(TokenKind::Plain).color)
+            );
+        }
+        println!("\x1b[0m");
+        let _ = index;
+    }
+    0
+}
+
+fn rgb(color: &str) -> String {
+    match parse_hex(color) {
+        Some((r, g, b)) => format!("{r};{g};{b}"),
+        None => "212;212;212".to_string(),
+    }
+}
+
+fn parse_hex(color: &str) -> Option<(u8, u8, u8)> {
+    let hex = color.strip_prefix('#')?;
+    if hex.len() < 6 {
+        return None;
+    }
+    Some((
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ))
+}
+
+fn search(query: &str, root: &Path) -> i32 {
+    let options = SearchOptions::default();
+    match ascode_workspace::search(root, query, &options) {
+        Ok(matches) => {
+            for m in &matches {
+                println!(
+                    "{}:{}:{}: {}",
+                    m.path.display(),
+                    m.line + 1,
+                    m.column + 1,
+                    m.preview
+                );
+            }
+            println!("\n{} match(es)", matches.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("search failed: {e}");
+            1
+        }
+    }
+}
+
+fn tree(root: &Path) -> i32 {
+    let options = TreeOptions {
+        excludes: Settings::defaults().file_excludes(),
+        ..Default::default()
+    };
+    match ascode_workspace::file_tree(root, &options) {
+        Ok(tree) => {
+            print_tree(&tree, 0);
+            0
+        }
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", root.display());
+            1
+        }
+    }
+}
+
+fn print_tree(entry: &ascode_workspace::TreeEntry, depth: usize) {
+    let indent = "  ".repeat(depth);
+    if depth > 0 {
+        println!(
+            "{indent}{}{}",
+            entry.name,
+            if entry.is_dir { "/" } else { "" }
+        );
+    }
+    for child in &entry.children {
+        print_tree(child, depth + 1);
+    }
+}
+
+fn status(root: &Path) -> i32 {
+    match ascode_workspace::git_status(root) {
+        Ok(entries) => {
+            for entry in &entries {
+                let mark = match entry.change {
+                    ascode_workspace::GitChange::Modified => "M",
+                    ascode_workspace::GitChange::Added => "A",
+                    ascode_workspace::GitChange::Deleted => "D",
+                    ascode_workspace::GitChange::Renamed => "R",
+                    ascode_workspace::GitChange::Untracked => "?",
+                    ascode_workspace::GitChange::Conflicted => "U",
+                };
+                println!(
+                    "{mark} {} {}",
+                    if entry.staged { "staged  " } else { "unstaged" },
+                    entry.path
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("git status failed: {e}");
+            1
+        }
+    }
+}
+
+fn info(path: &Path) -> i32 {
+    let Ok(text) = read_document(path) else {
+        eprintln!("cannot read {}", path.display());
+        return 1;
+    };
+    let mut buffer = TextBuffer::new(&text);
+    let highlighter = Highlighter::for_path(&path.to_string_lossy());
+    let language = highlighter.language_id();
+    let words: usize = text.split_whitespace().count();
+    let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    buffer.set_cursors(ascode_text::CursorSet::single(
+        ascode_text::Selection::cursor(Position::new(0, 0)),
+    ));
+    let cursors = buffer.cursors().clone();
+    ops::toggle_comment(&mut buffer, &cursors, highlighter.line_comment());
+    let commented = buffer.text() != text;
+    buffer.undo();
+    println!("path:      {}", path.display());
+    println!("language:  {}", language.as_str());
+    println!("bytes:     {}", text.len());
+    println!("lines:     {}", text.lines().count());
+    println!("words:     {words}");
+    println!("longest:   {longest} chars");
+    println!("comment:   {}", highlighter.line_comment());
+    println!("commented: {commented}");
+    0
+}
+
+fn bench() -> i32 {
+    let text = "fn main() {\n    println!(\"hello\");\n}\n".repeat(4000);
+    let start = std::time::Instant::now();
+    let mut buffer = TextBuffer::new(&text);
+    let open = start.elapsed();
+    let start = std::time::Instant::now();
+    for i in 0..2000 {
+        let line = (i * 7) % 4000;
+        buffer.insert(Position::new(line as u32, 0), "// edit\n");
+    }
+    let edits = start.elapsed();
+    let start = std::time::Instant::now();
+    for _ in 0..2000 {
+        buffer.undo();
+    }
+    let undo = start.elapsed();
+    let start = std::time::Instant::now();
+    let lines: Vec<String> = buffer.text().lines().map(|l| l.to_string()).collect();
+    let mut highlighter = Highlighter::for_path("bench.rs");
+    let tokenized = highlighter.tokenize_all(&lines, 0);
+    let highlight = start.elapsed();
+    println!(
+        "document:   {} bytes, {} lines",
+        buffer.len_bytes(),
+        buffer.line_count()
+    );
+    println!("open:       {:?}", open);
+    println!("2000 edits: {:?} ({:?}/edit)", edits, edits / 2000);
+    println!("2000 undos: {:?}", undo);
+    println!(
+        "highlight:  {:?} ({} tokens)",
+        highlight,
+        tokenized.iter().map(|t| t.tokens.len()).sum::<usize>()
+    );
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_command_succeeds() {
+        assert_eq!(run(["version".to_string()].into_iter()), 0);
+    }
+
+    #[test]
+    fn unknown_command_exits_two() {
+        assert_eq!(run(["nope".to_string()].into_iter()), 2);
+    }
+
+    #[test]
+    fn hex_colours_parse() {
+        assert_eq!(parse_hex("#1e1e1e"), Some((30, 30, 30)));
+        assert_eq!(parse_hex("bad"), None);
+    }
+
+    #[test]
+    fn bench_runs_without_panicking() {
+        assert_eq!(run(["bench".to_string()].into_iter()), 0);
+    }
+}
+
+/// Convenience for embedding: open a file into a buffer with settings applied.
+pub fn load(path: &Path) -> Result<(TextBuffer, PathBuf), String> {
+    let text = ascode_platform::read_text(path).map_err(|e| e.to_string())?;
+    Ok((TextBuffer::new(&text), path.to_path_buf()))
+}

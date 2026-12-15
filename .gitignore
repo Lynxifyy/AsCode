@@ -1,0 +1,23 @@
+# Upstream parity reference (vendored read-only copy of microsoft/vscode)
+/reference/
+
+/target/
+**/*.rs.bk
+
+# Android
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
+*.apk
+*.aab
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Agent workspace state
+.openhands/

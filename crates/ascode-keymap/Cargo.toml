@@ -1,0 +1,11 @@
+[package]
+name = "ascode-keymap"
+description = "Keybinding parsing, resolution and when-clause evaluation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[dependencies]

@@ -1,0 +1,352 @@
+//! Editing operations shared by the desktop and Android front ends: line
+//! moves, duplication, comment toggling, indentation and multi-cursor typing.
+
+use crate::buffer::TextBuffer;
+use crate::edit::TextEdit;
+use crate::selection::{CursorSet, Selection};
+use crate::{Position, Range};
+
+/// First and last line touched by the cursors. A selection that ends at
+/// column 0 does not include its final line, matching editor convention.
+pub fn selected_lines(cursors: &CursorSet) -> (u32, u32) {
+    let mut start = u32::MAX;
+    let mut end = 0;
+    for selection in cursors.items() {
+        let s = selection.start().line;
+        let mut e = selection.end().line;
+        if !selection.is_empty() && selection.end().character == 0 && e > s {
+            e -= 1;
+        }
+        start = start.min(s);
+        end = end.max(e);
+    }
+    if start == u32::MAX {
+        (0, 0)
+    } else {
+        (start, end)
+    }
+}
+
+fn block_bounds(buf: &TextBuffer, first: u32, last: u32) -> (usize, usize) {
+    let start = buf.offset_of_line(first);
+    let end = if last + 1 < buf.line_count() {
+        buf.offset_of_line(last + 1)
+    } else {
+        buf.len_bytes()
+    };
+    (start, end)
+}
+
+fn shift_lines(cursors: &CursorSet, delta: i64) -> CursorSet {
+    let mut items = Vec::with_capacity(cursors.len());
+    for selection in cursors.items() {
+        let shift = |p: Position| Position::new((p.line as i64 + delta).max(0) as u32, p.character);
+        items.push(Selection::new(
+            shift(selection.anchor),
+            shift(selection.active),
+        ));
+    }
+    CursorSet::new(items, cursors.primary_index())
+}
+
+/// Move the block of selected lines up by one line.
+pub fn move_lines_up(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    if first == 0 {
+        return cursors.clone();
+    }
+    let (block_start, block_end) = block_bounds(buf, first, last);
+    let prev_start = buf.offset_of_line(first - 1);
+    let prev = buf.slice(prev_start, block_start);
+    let block = buf.slice(block_start, block_end);
+    let text = format!("{block}{prev}");
+    buf.replace_bytes(prev_start, block_end, &text);
+    shift_lines(cursors, -1)
+}
+
+/// Move the block of selected lines down by one line.
+pub fn move_lines_down(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    if last + 1 >= buf.line_count() {
+        return cursors.clone();
+    }
+    let (block_start, block_end) = block_bounds(buf, first, last);
+    let next_end = if last + 2 < buf.line_count() {
+        buf.offset_of_line(last + 2)
+    } else {
+        buf.len_bytes()
+    };
+    let block = buf.slice(block_start, block_end);
+    let next = buf.slice(block_end, next_end);
+    let text = format!("{next}{block}");
+    buf.replace_bytes(block_start, next_end, &text);
+    shift_lines(cursors, 1)
+}
+
+/// Duplicate the selected lines below the block.
+pub fn duplicate_lines(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    let (start, end) = block_bounds(buf, first, last);
+    let mut block = buf.slice(start, end);
+    if !block.ends_with('\n') {
+        block.push('\n');
+    }
+    buf.insert_bytes(end, &block);
+    cursors.clone()
+}
+
+/// Delete every line touched by the cursors.
+pub fn delete_lines(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    let (start, end) = block_bounds(buf, first, last);
+    buf.replace_bytes(start, end, "");
+    let line = first.min(buf.line_count().saturating_sub(1));
+    CursorSet::single(Selection::cursor(Position::new(line, 0)))
+}
+
+/// Indent (`delta = 1`) or outdent (`delta = -1`) each selected line.
+pub fn indent_lines(
+    buf: &mut TextBuffer,
+    cursors: &CursorSet,
+    unit: &str,
+    delta: i32,
+) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    let mut edits = Vec::new();
+    for line in first..=last {
+        let content = buf.line(line);
+        if delta > 0 {
+            edits.push(TextEdit::insert(Position::new(line, 0), unit));
+        } else {
+            let strip = if content.starts_with(unit) {
+                unit.len()
+            } else {
+                content
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count()
+                    .min(unit.len())
+            };
+            if strip > 0 {
+                edits.push(TextEdit::delete(Range::new(
+                    Position::new(line, 0),
+                    Position::new(line, strip as u32),
+                )));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return cursors.clone();
+    }
+    let _ = buf.apply_edits(edits);
+    cursors.clone()
+}
+
+/// Comment or uncomment the selected lines with `token` (for example `//`).
+pub fn toggle_comment(buf: &mut TextBuffer, cursors: &CursorSet, token: &str) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    let lines: Vec<String> = (first..=last).map(|l| buf.line(l).to_string()).collect();
+    let non_empty: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+    let all_commented =
+        !non_empty.is_empty() && non_empty.iter().all(|l| l.trim_start().starts_with(token));
+
+    let mut edits = Vec::new();
+    if all_commented {
+        for (i, line) in lines.iter().enumerate() {
+            let indent = line.len() - line.trim_start().len();
+            let start = indent + token.len();
+            let mut end = start;
+            if line.as_bytes().get(end) == Some(&b' ') {
+                end += 1;
+            }
+            edits.push(TextEdit::delete(Range::new(
+                Position::new(first + i as u32, indent as u32),
+                Position::new(first + i as u32, end as u32),
+            )));
+        }
+    } else {
+        let indent = lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start().len())
+            .min()
+            .unwrap_or(0);
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            edits.push(TextEdit::insert(
+                Position::new(first + i as u32, indent as u32),
+                format!("{token} "),
+            ));
+        }
+    }
+    let _ = buf.apply_edits(edits);
+    cursors.clone()
+}
+
+/// Replace every cursor/selection with `text`, returning the new cursors.
+pub fn insert_at_cursors(buf: &mut TextBuffer, cursors: &CursorSet, text: &str) -> CursorSet {
+    let edits: Vec<TextEdit> = cursors
+        .items()
+        .iter()
+        .map(|s| TextEdit::replace(Range::new(s.start(), s.end()), text))
+        .collect();
+    let Ok(applied) = buf.apply_edits(edits) else {
+        return cursors.clone();
+    };
+    let items = applied
+        .iter()
+        .map(|edit| {
+            let end = buf.position_at(edit.end());
+            Selection::cursor(end)
+        })
+        .collect();
+    CursorSet::new(
+        items,
+        cursors.primary_index().min(applied.len().saturating_sub(1)),
+    )
+}
+
+/// Backspace at every cursor: delete the selection, or the character before it.
+pub fn backspace_at_cursors(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let mut edits = Vec::with_capacity(cursors.len());
+    for selection in cursors.items() {
+        if !selection.is_empty() {
+            edits.push(TextEdit::delete(Range::new(
+                selection.start(),
+                selection.end(),
+            )));
+        } else if selection.active.character > 0 {
+            let line = buf.line(selection.active.line);
+            let byte = crate::utf16_col_to_byte(&line, selection.active.character);
+            let prev = line[..byte]
+                .chars()
+                .next_back()
+                .map(|c| c.len_utf8())
+                .unwrap_or(0);
+            let prev_col = crate::utf16_len(&line[..byte - prev]);
+            edits.push(TextEdit::delete(Range::new(
+                Position::new(selection.active.line, prev_col),
+                selection.active,
+            )));
+        } else if selection.active.line > 0 {
+            let line = selection.active.line;
+            edits.push(TextEdit::delete(Range::new(
+                Position::new(line - 1, buf.line_len_utf16(line - 1)),
+                Position::new(line, 0),
+            )));
+        }
+    }
+    if edits.is_empty() {
+        return cursors.clone();
+    }
+    let Ok(applied) = buf.apply_edits(edits) else {
+        return cursors.clone();
+    };
+    let items = applied
+        .iter()
+        .map(|edit| Selection::cursor(buf.position_at(edit.start)))
+        .collect();
+    CursorSet::new(items, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cursor(line: u32, ch: u32) -> CursorSet {
+        CursorSet::single(Selection::cursor(Position::new(line, ch)))
+    }
+
+    #[test]
+    fn move_line_up_swaps_with_previous() {
+        let mut buf = TextBuffer::new("a\nb\nc");
+        let cursors = move_lines_up(&mut buf, &cursor(1, 0));
+        assert_eq!(buf.text(), "b\na\nc");
+        assert_eq!(cursors.primary().active.line, 0);
+    }
+
+    #[test]
+    fn move_line_up_at_top_is_noop() {
+        let mut buf = TextBuffer::new("a\nb");
+        move_lines_up(&mut buf, &cursor(0, 0));
+        assert_eq!(buf.text(), "a\nb");
+    }
+
+    #[test]
+    fn move_line_down_swaps_with_next() {
+        let mut buf = TextBuffer::new("a\nb\nc");
+        let cursors = move_lines_down(&mut buf, &cursor(0, 0));
+        assert_eq!(buf.text(), "b\na\nc");
+        assert_eq!(cursors.primary().active.line, 1);
+    }
+
+    #[test]
+    fn duplicate_line_inserts_copy_below() {
+        let mut buf = TextBuffer::new("a\nb");
+        duplicate_lines(&mut buf, &cursor(0, 0));
+        assert_eq!(buf.text(), "a\na\nb");
+    }
+
+    #[test]
+    fn delete_lines_removes_block() {
+        let mut buf = TextBuffer::new("a\nb\nc");
+        let cursors = delete_lines(&mut buf, &cursor(1, 0));
+        assert_eq!(buf.text(), "a\nc");
+        assert_eq!(cursors.primary().active, Position::new(1, 0));
+    }
+
+    #[test]
+    fn toggle_comment_adds_then_removes() {
+        let mut buf = TextBuffer::new("fn main() {\n    body();\n}");
+        let all = CursorSet::single(Selection::new(Position::new(0, 0), Position::new(2, 1)));
+        toggle_comment(&mut buf, &all, "//");
+        assert_eq!(buf.text(), "// fn main() {\n//     body();\n// }");
+        toggle_comment(&mut buf, &all, "//");
+        assert_eq!(buf.text(), "fn main() {\n    body();\n}");
+    }
+
+    #[test]
+    fn indent_and_outdent_roundtrip() {
+        let mut buf = TextBuffer::new("a\nb");
+        let all = CursorSet::single(Selection::new(Position::new(0, 0), Position::new(1, 1)));
+        indent_lines(&mut buf, &all, "    ", 1);
+        assert_eq!(buf.text(), "    a\n    b");
+        indent_lines(&mut buf, &all, "    ", -1);
+        assert_eq!(buf.text(), "a\nb");
+    }
+
+    #[test]
+    fn multi_cursor_insert_writes_everywhere() {
+        let mut buf = TextBuffer::new("one\ntwo\nthree");
+        let cursors = CursorSet::new(
+            vec![
+                Selection::cursor(Position::new(0, 0)),
+                Selection::cursor(Position::new(1, 0)),
+                Selection::cursor(Position::new(2, 0)),
+            ],
+            0,
+        );
+        let after = insert_at_cursors(&mut buf, &cursors, "> ");
+        assert_eq!(buf.text(), "> one\n> two\n> three");
+        assert_eq!(after.len(), 3);
+        assert_eq!(after.items()[0].active, Position::new(0, 2));
+    }
+
+    #[test]
+    fn backspace_joins_lines() {
+        let mut buf = TextBuffer::new("ab\ncd");
+        let after = backspace_at_cursors(&mut buf, &cursor(1, 0));
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(after.primary().active, Position::new(0, 2));
+    }
+
+    #[test]
+    fn backspace_deletes_selection() {
+        let mut buf = TextBuffer::new("hello world");
+        let cursors = CursorSet::single(Selection::new(Position::new(0, 0), Position::new(0, 5)));
+        backspace_at_cursors(&mut buf, &cursors);
+        assert_eq!(buf.text(), " world");
+    }
+}

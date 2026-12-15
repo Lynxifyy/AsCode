@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ascode-text",
+    "crates/ascode-syntax",
+    "crates/ascode-config",
+    "crates/ascode-keymap",
+    "crates/ascode-commands",
+    "crates/ascode-lsp",
+    "crates/ascode-workspace",
+    "crates/ascode-terminal",
+    "crates/ascode-ext",
+    "crates/ascode-ui",
+    "crates/ascode-platform",
+    "crates/ascode-cli",
+    "crates/ascode-gui",
+    "crates/ascode-android",
+    "xtask",
+]
+exclude = ["reference/vscode", "android"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1

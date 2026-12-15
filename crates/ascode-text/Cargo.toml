@@ -1,0 +1,12 @@
+[package]
+name = "ascode-text"
+description = "Chunked rope, edits, undo and multi-cursor selections"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[dependencies]
+thiserror = { workspace = true }

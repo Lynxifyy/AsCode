@@ -1,0 +1,12 @@
+[package]
+name = "ascode-ui"
+description = "Framework-agnostic editor view models: tabs, layout, minimap, decorations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[dependencies]
+ascode-text = { path = "../ascode-text" }
