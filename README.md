@@ -62,6 +62,19 @@ Recommended and Walkthroughs. Dark and light themes follow the VS Code palettes,
 and the launcher icon is generated from the same mark by
 `android/tools/make_icon.py` (legacy densities plus an adaptive icon).
 
+## Releases
+
+`v0.1.0` ships `ascode-0.1.0.apk` (arm64-v8a + x86_64, minSdk 26), signed with
+the AsCode release key
+(SHA-256 `AF:53:96:E9:EF:35:52:B2:B6:15:46:91:B1:76:E6:93:4C:A5:00:A2:CC:F2:61:29:8E:6F:41:BB:B2:E0:74:FA`).
+That key never rotates: a new one would force every user to uninstall, and the
+workspace lives in the app's private storage. Rebuild the same artifact with
+
+```bash
+RELEASE=1 KEYSTORE=/path/ascode-release.jks KEY_ALIAS=ascode \
+STORE_PASSWORD=... KEY_PASSWORD=... ./scripts/build-apk.sh
+```
+
 ## The 96.2% rule
 
 `cargo xtask loc` counts first-party source lines and fails when the Rust share

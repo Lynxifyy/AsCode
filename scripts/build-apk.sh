@@ -11,7 +11,9 @@ JAR="$ANDROID_HOME/platforms/android-$API/android.jar"
 OUT=${OUT:-target/android}
 ABIS=${ABIS:-"arm64-v8a x86_64"}
 VERSION_CODE=${VERSION_CODE:-1}
-VERSION_NAME=${VERSION_NAME:-0.1.0}
+VERSION_NAME=${VERSION_NAME:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+# RELEASE=1 drops android:debuggable and signs with the release key.
+RELEASE=${RELEASE:-0}
 
 [ -x "$BUILD_TOOLS/aapt2" ] || { echo "missing $BUILD_TOOLS/aapt2" >&2; exit 1; }
 [ -f "$JAR" ] || { echo "missing $JAR (install platforms;android-$API)" >&2; exit 1; }
@@ -32,7 +34,11 @@ echo "==> aapt2"
 rm -rf "$OUT/res" "$OUT/apk" "$OUT/lib"
 mkdir -p "$OUT/res" "$OUT/apk"
 # Gradle injects the package name from `namespace`; aapt2 wants it in the manifest.
-sed -e 's|<manifest |<manifest package="dev.ascode" |' -e 's|<application|<application android:debuggable="true"|' android/app/src/main/AndroidManifest.xml > "$OUT/AndroidManifest.xml"
+if [ "$RELEASE" = 1 ]; then
+  sed -e 's|<manifest |<manifest package="dev.ascode" |' android/app/src/main/AndroidManifest.xml > "$OUT/AndroidManifest.xml"
+else
+  sed -e 's|<manifest |<manifest package="dev.ascode" |' -e 's|<application|<application android:debuggable="true"|' android/app/src/main/AndroidManifest.xml > "$OUT/AndroidManifest.xml"
+fi
 "$BUILD_TOOLS/aapt2" compile --dir android/app/src/main/res -o "$OUT/res/resources.zip"
 "$BUILD_TOOLS/aapt2" link -o "$OUT/apk/unsigned.apk" -I "$JAR" \
   --manifest "$OUT/AndroidManifest.xml" \
@@ -47,12 +53,25 @@ cp -r "$OUT/jniLibs/." "$OUT/lib/"
 
 echo "==> align and sign"
 "$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/apk/unsigned.apk" "$OUT/apk/aligned.apk"
-KEYSTORE="$OUT/debug.keystore"
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
-    -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+if [ "$RELEASE" = 1 ]; then
+  : "${KEYSTORE:?set KEYSTORE to the release keystore for RELEASE=1}"
+  : "${KEY_ALIAS:?set KEY_ALIAS}"
+  : "${STORE_PASSWORD:?set STORE_PASSWORD}"
+  : "${KEY_PASSWORD:?set KEY_PASSWORD}"
+  APK="$OUT/ascode-$VERSION_NAME.apk"
+  "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+    --ks-pass "pass:$STORE_PASSWORD" --key-pass "pass:$KEY_PASSWORD" \
+    --out "$APK" "$OUT/apk/aligned.apk"
+else
+  KEYSTORE="$OUT/debug.keystore"
+  if [ ! -f "$KEYSTORE" ]; then
+    keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
+      -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+  fi
+  APK="$OUT/ascode-debug.apk"
+  "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
+    --out "$APK" "$OUT/apk/aligned.apk"
 fi
-"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
-  --out "$OUT/ascode-debug.apk" "$OUT/apk/aligned.apk"
-echo "APK: $OUT/ascode-debug.apk"
+"$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | head -4
+echo "APK: $APK"
