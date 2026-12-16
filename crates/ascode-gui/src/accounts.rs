@@ -232,7 +232,7 @@ impl State {
             match receiver.try_recv() {
                 Ok(Event::Code(code)) => {
                     if self.loopback_running {
-                        let opened = ascode_auth::open_browser(&code.verification_uri);
+                        let opened = crate::open_url(&code.verification_uri);
                         if !opened {
                             self.error = Some(format!(
                                 "Open this URL to continue: {}",
@@ -423,7 +423,7 @@ impl State {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     if ui.button("Open github.com/login/device").clicked() {
-                                        ascode_auth::open_browser(&device.verification_uri);
+                                        crate::open_url(&device.verification_uri);
                                     }
                                     if ui.small_button("Copy code").clicked() {
                                         crate::clipboard::write(&device.user_code);
@@ -559,10 +559,8 @@ impl State {
                         )
                         .clicked()
                         {
-                            let _ = ascode_auth::open_browser(&format!(
-                                "https://github.com/{}",
-                                account.login
-                            ));
+                            let _ =
+                                crate::open_url(&format!("https://github.com/{}", account.login));
                         }
                     }
                 });

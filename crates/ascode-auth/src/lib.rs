@@ -493,13 +493,14 @@ pub fn sign_in_with_token(
 }
 
 /// Open `url` in the system browser.
+///
+/// Android is handled by the workbench (`android_intent::open_url`): `am start`
+/// needs the shell user, so an app uid cannot use it.
 pub fn open_browser(url: &str) -> bool {
-    let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "android") {
-        (
-            "am",
-            vec!["start", "-a", "android.intent.action.VIEW", "-d", url],
-        )
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "android") {
+        return false;
+    }
+    let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("open", vec![url])
     } else {
         ("xdg-open", vec![url])

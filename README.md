@@ -91,8 +91,9 @@ The token is stored in `auth.json` (0600) under the app's config directory and
 
 ## Releases
 
-`v0.1.0` ships `ascode-0.1.0.apk` (arm64-v8a + x86_64, minSdk 26), signed with
-the AsCode release key
+The latest release is `v0.3.0`: `ascode-0.3.0-arm64.apk` and
+`ascode-0.3.0-universal.apk` (arm64-v8a + x86_64, minSdk 26), signed with the
+AsCode release key
 (SHA-256 `AF:53:96:E9:EF:35:52:B2:B6:15:46:91:B1:76:E6:93:4C:A5:00:A2:CC:F2:61:29:8E:6F:41:BB:B2:E0:74:FA`).
 That key never rotates: a new one would force every user to uninstall, and the
 workspace lives in the app's private storage. Rebuild the same artifact with
@@ -101,6 +102,12 @@ workspace lives in the app's private storage. Rebuild the same artifact with
 RELEASE=1 KEYSTORE=/path/ascode-release.jks KEY_ALIAS=ascode \
 STORE_PASSWORD=... KEY_PASSWORD=... ./scripts/build-apk.sh
 ```
+
+`.github/workflows/release.yml` does this on a `v*` tag: the keystore, alias and
+passwords come from repository Actions secrets (`ANDROID_KEYSTORE_B64`,
+`ANDROID_KEY_ALIAS`, `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_PASSWORD`), the
+release notes come from `.github/release-notes/<tag>.md`, and the APKs plus
+`SHA256SUMS` are attached to the release. Nothing about the key is in the tree.
 
 ## The 96.2% rule
 

@@ -330,6 +330,18 @@ impl eframe::App for StartupFailure {
     }
 }
 
+/// Open a URL in the system browser.
+fn open_url(url: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android_intent::open_url(url)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        ascode_auth::open_browser(url)
+    }
+}
+
 /// Builds the workbench, or a readable error screen if construction panics.
 #[cfg(target_os = "android")]
 pub fn startup_app(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
@@ -550,6 +562,71 @@ pub mod android_ime {
 
     pub fn ime_height_px() -> u32 {
         IME_PX.load(Ordering::Relaxed)
+    }
+}
+
+/// Opening links on Android.
+///
+/// `am start` from an app uid is not reliable (the wrapper expects the shell
+/// user), so the browser is started with a real `ACTION_VIEW` intent through
+/// the activity, which is allowed from any thread.
+#[cfg(target_os = "android")]
+pub mod android_intent {
+    use jni::objects::{JObject, JValue};
+
+    pub fn open_url(url: &str) -> bool {
+        let activity = crate::android_ime::activity();
+        if activity.is_null() {
+            return false;
+        }
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) })
+        else {
+            return false;
+        };
+        let Ok(mut env) = vm.attach_current_thread_permanently() else {
+            return false;
+        };
+        let activity: JObject = unsafe { JObject::from_raw(activity.cast() as jni::sys::jobject) };
+        let result = (|| -> jni::errors::Result<()> {
+            let action = env.new_string("android.intent.action.VIEW")?;
+            let url = env.new_string(url)?;
+            let uri = env
+                .call_static_method(
+                    "android/net/Uri",
+                    "parse",
+                    "(Ljava/lang/String;)Landroid/net/Uri;",
+                    &[JValue::Object(&url)],
+                )?
+                .l()?;
+            let intent = env.new_object(
+                "android/content/Intent",
+                "(Ljava/lang/String;Landroid/net/Uri;)V",
+                &[JValue::Object(&action), JValue::Object(&uri)],
+            )?;
+            // The activity is not the caller's task when the event loop runs on
+            // the native glue thread.
+            env.call_method(
+                &intent,
+                "addFlags",
+                "(I)Landroid/content/Intent;",
+                &[JValue::Int(0x1000_0000)],
+            )?;
+            env.call_method(
+                &activity,
+                "startActivity",
+                "(Landroid/content/Intent;)V",
+                &[JValue::Object(&intent)],
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            log::warn!("could not open {url}: {error}");
+            return false;
+        }
+        true
     }
 }
 
@@ -2986,9 +3063,7 @@ impl EditorApp {
                             }
                         }
                         if ui.button("Open GitHub issues").clicked() {
-                            ascode_auth::open_browser(
-                                "https://github.com/Lynxifyy/AsCode/issues/new",
-                            );
+                            open_url("https://github.com/Lynxifyy/AsCode/issues/new");
                         }
                     });
                 }
