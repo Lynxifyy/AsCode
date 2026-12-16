@@ -192,6 +192,7 @@ dependencies = [
 name = "ascode-gui"
 version = "0.2.1"
 dependencies = [
+ "arboard",
  "ascode-auth",
  "ascode-commands",
  "ascode-config",

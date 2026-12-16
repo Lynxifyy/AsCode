@@ -66,6 +66,28 @@ Recommended and Walkthroughs. Dark and light themes follow the VS Code palettes,
 and the launcher icon is generated from the same mark by
 `android/tools/make_icon.py` (legacy densities plus an adaptive icon).
 
+## Signing in to GitHub
+
+The Accounts dialog signs in with GitHub's device flow: press **Sign in with a
+code**, and AsCode shows a short code to type at `github.com/login/device`. No
+password, no callback URL, and it works the same on a tablet as on a desktop.
+The OAuth app's client id is built in (`Iv23liwSy0JaTW7im8Aw`), so there is
+nothing to configure.
+
+* **Browser flow** (desktop only) listens on `127.0.0.1:53682`. The code
+  exchange is authenticated, so it needs the client secret: release builds read
+  it from the `ASCODE_GITHUB_CLIENT_SECRET` repository secret at build time, a
+  local build from the environment, and the dialog accepts one into the
+  *Advanced* section for the current session. The secret is never committed:
+  the repository is public.
+* **Personal access tokens** still work. `Paste` reads the system clipboard
+  through `ClipboardManager` on Android, because egui's clipboard backend is
+  desktop-only and Ctrl+V does nothing there; the same button fills the client
+  id and secret fields. The field is masked, so check with `Show` if in doubt.
+
+The token is stored in `auth.json` (0600) under the app's config directory and
+`ascode-scm` uses it for HTTPS push and pull.
+
 ## Releases
 
 `v0.1.0` ships `ascode-0.1.0.apk` (arm64-v8a + x86_64, minSdk 26), signed with

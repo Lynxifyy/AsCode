@@ -26,11 +26,23 @@ pub enum Action {
     Message(String),
 }
 
+/// Which dialog field a Paste button fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    ClientId,
+    ClientSecret,
+    Token,
+}
+
 pub struct State {
     store: TokenStore,
     pub credential: Option<Credential>,
     pub client_id: String,
+    pub client_secret: String,
     pub pat: String,
+    /// Set when a paste was attempted with an empty clipboard, so the dialog can
+    /// say so instead of silently doing nothing.
+    pub paste_hint: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
     pub dialog: bool,
@@ -50,7 +62,9 @@ impl State {
             store,
             credential,
             client_id: String::new(),
+            client_secret: String::new(),
             pat: String::new(),
+            paste_hint: None,
             busy: false,
             error: None,
             dialog: false,
@@ -59,6 +73,45 @@ impl State {
             token_visible: false,
             loopback_running: false,
             just_signed_in: false,
+        }
+    }
+
+    /// Take the client id and secret from settings (or the environment).
+    ///
+    /// The id falls back to the app AsCode ships with, so the dialog is ready to
+    /// use; the secret is only needed by the loopback flow and never ships in
+    /// the repository.
+    pub fn configure(&mut self, settings: &ascode_config::Settings) {
+        if self.client_id.trim().is_empty() {
+            if let Some(id) = ascode_auth::client_id(settings.get_str("github.clientId")) {
+                self.client_id = id;
+            }
+        }
+        if self.client_secret.trim().is_empty() {
+            if let Some(secret) =
+                ascode_auth::client_secret(settings.get_str("github.clientSecret"))
+            {
+                self.client_secret = secret;
+            }
+        }
+    }
+
+    /// Paste into one of the dialog fields, reporting an empty clipboard.
+    pub fn paste_into(&mut self, field: Field) {
+        match crate::clipboard::read() {
+            Some(text) => {
+                let text = text.trim().to_string();
+                match field {
+                    Field::ClientId => self.client_id = text,
+                    Field::ClientSecret => self.client_secret = text,
+                    Field::Token => self.pat = text,
+                }
+                self.paste_hint = None;
+            }
+            None => {
+                self.paste_hint =
+                    Some("The clipboard is empty, or Android has not granted access.".into())
+            }
         }
     }
 
@@ -118,9 +171,15 @@ impl State {
             self.error = Some("No OAuth client id configured.".into());
             return;
         };
+        let secret = self.client_secret.trim().to_string();
+        let secret = if secret.is_empty() {
+            None
+        } else {
+            Some(secret)
+        };
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = ascode_auth::loopback_flow(&client_id, None, |url| {
+            let result = ascode_auth::loopback_flow(&client_id, secret.as_deref(), |url| {
                 let _ = sender.send(Event::Code(DeviceCode {
                     device_code: String::new(),
                     user_code: String::new(),
@@ -148,7 +207,7 @@ impl State {
     pub fn start_token_sign_in(&mut self) {
         let token = self.pat.trim().to_string();
         if token.is_empty() {
-            self.error = Some("Paste a token first.".into());
+            self.error = Some("Paste a token first, or use Sign in with a code.".into());
             return;
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -305,35 +364,14 @@ impl State {
                             .size(13.0)
                             .color(colors.text),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Create a GitHub OAuth app (or GitHub App) with the callback below, \
-                             then paste its client id here. The device flow needs no callback at \
-                             all, which is what makes it work on a phone.",
+                            "Sign in with a short code: no password, no browser needed, and it \
+                             works the same on a phone. The app is already configured.",
                         )
                         .size(12.0)
                         .color(colors.muted),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Callback URL").size(11.5).color(colors.muted));
-                        let url = ascode_auth::redirect_url();
-                        ui.add(
-                            egui::Label::new(RichText::new(&url).monospace().size(11.5))
-                                .selectable(true),
-                        );
-                        if ui.small_button("Copy").clicked() {
-                            ctx.copy_text(url);
-                            action = Action::Message("Callback URL copied".into());
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Client id").size(11.5).color(colors.muted));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.client_id)
-                            .hint_text("Iv1.0123456789abcdef")
-                            .desired_width(f32::INFINITY),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -354,7 +392,8 @@ impl State {
                                 egui::Button::new("Use this computer's browser"),
                             )
                             .on_hover_text(format!(
-                                "Listens on {} and receives the callback",
+                                "Listens on {} and receives the callback. Needs the client \
+                                 secret, because the code exchange is authenticated.",
                                 ascode_auth::redirect_url()
                             ))
                             .clicked()
@@ -382,14 +421,62 @@ impl State {
                                         .color(colors.text),
                                 );
                                 ui.add_space(4.0);
-                                if ui
-                                    .button(format!("Open {}", device.verification_uri))
-                                    .clicked()
-                                {
-                                    ascode_auth::open_browser(&device.verification_uri);
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui.button("Open github.com/login/device").clicked() {
+                                        ascode_auth::open_browser(&device.verification_uri);
+                                    }
+                                    if ui.small_button("Copy code").clicked() {
+                                        crate::clipboard::write(&device.user_code);
+                                        action = Action::Message("Code copied".into());
+                                    }
+                                });
                             });
                     }
+                    ui.add_space(10.0);
+                    ui.collapsing("Advanced", |ui| {
+                        ui.label(RichText::new("Client id").size(11.5).color(colors.muted));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.client_id)
+                                    .hint_text(ascode_auth::DEFAULT_CLIENT_ID)
+                                    .desired_width(ui.available_width() - 66.0),
+                            );
+                            if ui.small_button("Paste").clicked() {
+                                self.paste_into(Field::ClientId);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Client secret (only the browser flow needs it)")
+                                .size(11.5)
+                                .color(colors.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.client_secret)
+                                    .password(true)
+                                    .hint_text("optional")
+                                    .desired_width(ui.available_width() - 66.0),
+                            );
+                            if ui.small_button("Paste").clicked() {
+                                self.paste_into(Field::ClientSecret);
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Held in memory for this session. Set github.clientSecret in \
+                                 settings or ASCODE_GITHUB_CLIENT_SECRET to keep it.",
+                            )
+                            .size(10.5)
+                            .color(colors.muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Callback URL: {}", ascode_auth::redirect_url()))
+                                .size(10.5)
+                                .color(colors.muted),
+                        );
+                    });
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("Or paste a personal access token")
@@ -397,13 +484,21 @@ impl State {
                             .color(colors.muted),
                     );
                     ui.horizontal(|ui| {
-                        let field = ui.add_sized(
-                            [ui.available_width() - 76.0, 26.0],
+                        ui.add_sized(
+                            [ui.available_width() - 132.0, 26.0],
                             egui::TextEdit::singleline(&mut self.pat)
-                                .password(true)
-                                .hint_text("ghp_…"),
+                                .password(!self.token_visible)
+                                .hint_text("ghp_… or github_pat_…"),
                         );
-                        let _ = field;
+                        if ui.small_button("Paste").clicked() {
+                            self.paste_into(Field::Token);
+                        }
+                        if ui
+                            .small_button(if self.token_visible { "Hide" } else { "Show" })
+                            .clicked()
+                        {
+                            self.token_visible = !self.token_visible;
+                        }
                         if ui
                             .add_enabled(
                                 !self.busy && !self.pat.trim().is_empty(),
@@ -414,6 +509,21 @@ impl State {
                             self.start_token_sign_in();
                         }
                     });
+                    ui.label(
+                        RichText::new(
+                            "Dots mean the field is filled. Use Paste when the keyboard \
+                             cannot paste into a masked field.",
+                        )
+                        .size(10.5)
+                        .color(colors.muted),
+                    );
+                    if let Some(hint) = self.paste_hint.clone() {
+                        ui.label(
+                            RichText::new(hint)
+                                .size(10.5)
+                                .color(Color32::from_rgb(0xD7, 0x9B, 0x3C)),
+                        );
+                    }
                 }
                 if self.busy {
                     ui.add_space(8.0);
@@ -458,5 +568,41 @@ impl State {
                 });
             });
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State::new(std::env::temp_dir().join(format!("ascode-accounts-{}", std::process::id())))
+    }
+
+    #[test]
+    fn configure_fills_the_shipped_client_id() {
+        let mut state = state();
+        assert!(state.client_id.is_empty());
+        state.configure(&ascode_config::Settings::defaults());
+        assert_eq!(state.client_id, ascode_auth::DEFAULT_CLIENT_ID);
+    }
+
+    #[test]
+    fn configure_prefers_the_settings_value() {
+        let mut settings = ascode_config::Settings::defaults();
+        settings.set("github.clientId", serde_json::json!("Iv1.mine"));
+        settings.set("github.clientSecret", serde_json::json!("s3cret"));
+        let mut state = state();
+        state.configure(&settings);
+        assert_eq!(state.client_id, "Iv1.mine");
+        assert_eq!(state.client_secret, "s3cret");
+    }
+
+    #[test]
+    fn configure_never_overwrites_a_typed_value() {
+        let mut state = state();
+        state.client_id = "typed".into();
+        state.configure(&ascode_config::Settings::defaults());
+        assert_eq!(state.client_id, "typed");
     }
 }

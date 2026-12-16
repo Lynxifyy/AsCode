@@ -20,6 +20,11 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      # Baked into ascode-auth so the shipped APK can run the browser flow.
+      # Empty when the repository has no secret; sign-in then uses the device
+      # flow, which needs only the public client id.
+      ASCODE_GITHUB_CLIENT_SECRET: ${{ secrets.ASCODE_GITHUB_CLIENT_SECRET }}
     steps:
       - uses: actions/checkout@v4
 

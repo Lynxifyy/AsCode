@@ -5,6 +5,7 @@
 
 mod accounts;
 mod chrome;
+mod clipboard;
 mod completion;
 mod editing;
 mod extensions;
@@ -358,6 +359,11 @@ pub mod android_ime {
         start_inset_poller();
     }
 
+    /// The `NativeActivity` pointer, for other JNI helpers.
+    pub fn activity() -> *mut c_void {
+        ACTIVITY.load(Ordering::Relaxed)
+    }
+
     /// Inset queries are JNI round trips. Doing them on the event loop thread
     /// stalls input dispatch long enough for the system to ANR the window, so
     /// a background thread polls them and the workbench only reads atomics.
@@ -544,6 +550,138 @@ pub mod android_ime {
 
     pub fn ime_height_px() -> u32 {
         IME_PX.load(Ordering::Relaxed)
+    }
+}
+
+/// The Android clipboard, reached through the activity.
+///
+/// `egui-winit`'s clipboard backend is `arboard`, which does not exist on
+/// Android, so paste in a text field is a no-op there. This is the same JNI
+/// route the inset poller uses: call `ClipboardManager` on the activity.
+#[cfg(target_os = "android")]
+pub mod android_clipboard {
+    use jni::objects::{JObject, JString, JValue};
+
+    fn manager<'local>(
+        env: &mut jni::JNIEnv<'local>,
+        activity: &JObject<'local>,
+    ) -> jni::errors::Result<JObject<'local>> {
+        let service = env.new_string("clipboard")?;
+        env.call_method(
+            activity,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[JValue::Object(&service)],
+        )?
+        .l()
+    }
+
+    pub fn read() -> Option<String> {
+        let activity = crate::android_ime::activity();
+        if activity.is_null() {
+            return None;
+        }
+        let vm =
+            unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) }.ok()?;
+        let mut env = vm.attach_current_thread_permanently().ok()?;
+        let activity: JObject = unsafe { JObject::from_raw(activity.cast() as jni::sys::jobject) };
+        let result = (|| -> jni::errors::Result<Option<String>> {
+            let manager = manager(&mut env, &activity)?;
+            if manager.is_null() {
+                return Ok(None);
+            }
+            let clip = env
+                .call_method(
+                    &manager,
+                    "getPrimaryClip",
+                    "()Landroid/content/ClipData;",
+                    &[],
+                )?
+                .l()?;
+            if clip.is_null() {
+                return Ok(None);
+            }
+            let count = env.call_method(&clip, "getItemCount", "()I", &[])?.i()?;
+            if count == 0 {
+                return Ok(None);
+            }
+            let item = env
+                .call_method(
+                    &clip,
+                    "getItemAt",
+                    "(I)Landroid/content/ClipData$Item;",
+                    &[JValue::Int(0)],
+                )?
+                .l()?;
+            if item.is_null() {
+                return Ok(None);
+            }
+            let text = env
+                .call_method(&item, "getText", "()Ljava/lang/CharSequence;", &[])?
+                .l()?;
+            if text.is_null() {
+                return Ok(None);
+            }
+            let string = env
+                .call_method(&text, "toString", "()Ljava/lang/String;", &[])?
+                .l()?;
+            let text: String = env.get_string(&JString::from(string))?.into();
+            Ok(Some(text).filter(|text| !text.is_empty()))
+        })();
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        match result {
+            Ok(text) => text,
+            Err(error) => {
+                log::debug!("clipboard read failed: {error}");
+                None
+            }
+        }
+    }
+
+    pub fn write(text: &str) {
+        let activity = crate::android_ime::activity();
+        if activity.is_null() {
+            return;
+        }
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) })
+        else {
+            return;
+        };
+        let Ok(mut env) = vm.attach_current_thread_permanently() else {
+            return;
+        };
+        let activity: JObject = unsafe { JObject::from_raw(activity.cast() as jni::sys::jobject) };
+        let result = (|| -> jni::errors::Result<()> {
+            let manager = manager(&mut env, &activity)?;
+            if manager.is_null() {
+                return Ok(());
+            }
+            let label = env.new_string("AsCode")?;
+            let value = env.new_string(text)?;
+            let clip = env
+                .call_static_method(
+                    "android/content/ClipData",
+                    "newPlainText",
+                    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+                    &[JValue::Object(&label), JValue::Object(&value)],
+                )?
+                .l()?;
+            env.call_method(
+                &manager,
+                "setPrimaryClip",
+                "(Landroid/content/ClipData;)V",
+                &[JValue::Object(&clip)],
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            log::debug!("clipboard write failed: {error}");
+        }
     }
 }
 
@@ -780,7 +918,8 @@ impl EditorApp {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| root.clone());
-        let accounts = accounts::State::new(config_dir);
+        let mut accounts = accounts::State::new(config_dir);
+        accounts.configure(&settings);
         let mut splash = splash::Splash::new();
         splash.step(0.15, "Loading settings");
         let wizard = if setup_complete {
@@ -2214,7 +2353,9 @@ impl EditorApp {
                                 self.notify("Signed out of GitHub");
                             }
                             "callback" => {
-                                ui.ctx().copy_text(ascode_auth::redirect_url());
+                                let url = ascode_auth::redirect_url();
+                                ui.ctx().copy_text(url.clone());
+                                clipboard::write(&url);
                                 self.notify("OAuth callback URL copied");
                             }
                             _ => self.open_accounts(),
@@ -2893,6 +3034,7 @@ impl EditorApp {
     }
 
     fn open_accounts(&mut self) {
+        self.accounts.configure(&self.settings);
         self.accounts.dialog = true;
     }
 
@@ -3116,6 +3258,7 @@ impl EditorApp {
             "copy" => {
                 let text = target.display().to_string();
                 ui.ctx().copy_text(text.clone());
+                clipboard::write(&text);
                 self.notify(format!("Copied {text}"));
             }
             _ => {}

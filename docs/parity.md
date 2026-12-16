@@ -36,7 +36,8 @@ from `cargo xtask parity`.
 | Run and Debug view (Cargo/npm/Go/Python detection, output) | partial (no debug adapter) | `ascode-gui` |
 | Extensions view (language server inventory + override) | done | `ascode-gui` |
 | Welcome page, walkthroughs, accounts, notifications | done | `ascode-gui` |
-| GitHub sign-in (device flow, PAT) + push/pull | done | `ascode-auth`, `ascode-scm` |
+| GitHub sign-in (device flow, browser flow, PAT) + push/pull | done | `ascode-auth`, `ascode-scm` |
+| Clipboard (copy and paste) | done (JNI `ClipboardManager` on Android, `arboard` on desktop) | `ascode-gui` |
 | Search across files (literal + regex subset) | done | `ascode-workspace` |
 | Git status decorations | partial (parser + CLI) | `ascode-workspace` |
 | SCM view | done | `ascode-gui` |

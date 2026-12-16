@@ -19,6 +19,15 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// The AsCode GitHub app, so sign-in works without any setup.
+///
+/// A client id is public: it only identifies the app in the authorize request.
+/// The matching secret is deliberately *not* in the repository (this binary is
+/// public); the web/loopback flow reads it from `ASCODE_GITHUB_CLIENT_SECRET` or
+/// from `github.clientSecret` in the user's settings. The device flow needs no
+/// secret at all, which is why it is the default on both desktop and Android.
+pub const DEFAULT_CLIENT_ID: &str = "Iv23liwSy0JaTW7im8Aw";
+
 /// Port the loopback flow listens on. Fixed so the redirect URL can be
 /// registered once in the GitHub app settings.
 pub const REDIRECT_PORT: u16 = 53682;
@@ -507,9 +516,39 @@ pub fn open_browser(url: &str) -> bool {
 /// the binary; the setup dialog tells the user to create their own app.
 pub const CLIENT_ID_ENV: &str = "ASCODE_GITHUB_CLIENT_ID";
 
-/// The client id to use: environment first, then settings, then none.
+/// Environment variable for the client secret, for the loopback flow.
+pub const CLIENT_SECRET_ENV: &str = "ASCODE_GITHUB_CLIENT_SECRET";
+
+/// Secret baked in at build time, when CI has one.
+///
+/// Release builds read `ASCODE_GITHUB_CLIENT_SECRET` from the repository
+/// secrets, so a shipped binary can run the browser flow while the repository
+/// itself holds no secret. A local build has `None` here and falls back to the
+/// environment or to settings.
+pub const BUILD_CLIENT_SECRET: Option<&str> = option_env!("ASCODE_GITHUB_CLIENT_SECRET");
+
+/// The client id to use: environment first, then settings, then the built-in app.
 pub fn client_id(settings_value: Option<&str>) -> Option<String> {
     std::env::var(CLIENT_ID_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            settings_value
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| Some(DEFAULT_CLIENT_ID.to_string()))
+}
+
+/// The client secret for the loopback flow, or `None` when it is not configured.
+///
+/// Order: the value baked in at build time, then the environment, then settings.
+pub fn client_secret(settings_value: Option<&str>) -> Option<String> {
+    if let Some(secret) = BUILD_CLIENT_SECRET.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(secret.to_string());
+    }
+    std::env::var(CLIENT_SECRET_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| {
@@ -627,6 +666,21 @@ mod tests {
             client_id(Some(" from-settings ")).as_deref(),
             Some("from-settings")
         );
-        assert_eq!(client_id(Some("  ")), None);
+        // No settings value falls back to the app AsCode ships with.
+        assert_eq!(client_id(Some("  ")).as_deref(), Some(DEFAULT_CLIENT_ID));
+    }
+
+    #[test]
+    fn client_secret_is_optional_and_prefers_the_environment() {
+        if BUILD_CLIENT_SECRET.is_some() {
+            // Release builds bake one in; the precedence is covered by CI.
+            return;
+        }
+        assert_eq!(client_secret(None), None);
+        assert_eq!(client_secret(Some(" ")), None);
+        assert_eq!(client_secret(Some(" s3cret ")).as_deref(), Some("s3cret"));
+        std::env::set_var(CLIENT_SECRET_ENV, "from-env");
+        assert_eq!(client_secret(Some("s3cret")).as_deref(), Some("from-env"));
+        std::env::remove_var(CLIENT_SECRET_ENV);
     }
 }
