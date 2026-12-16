@@ -242,13 +242,18 @@ fn common_page(
             .strong(),
     );
     ui.add_space(6.0);
+    let configured = current.get_str("github.clientId").filter(|v| !v.is_empty());
     ui.label(
         RichText::new(format!(
             "GitHub OAuth client id: {}",
-            current
-                .get_str("github.clientId")
-                .filter(|value| !value.is_empty())
-                .unwrap_or("not set")
+            match (configured, ascode_auth::client_id(None)) {
+                (Some(id), _) => id.to_string(),
+                (None, Some(id)) => format!(
+                    "{} (built in; set github.clientId to override)",
+                    short_client_id(&id)
+                ),
+                (None, None) => "not set".to_string(),
+            }
         ))
         .size(12.0)
         .color(colors.muted),
@@ -369,4 +374,12 @@ fn shortcuts_page(ui: &mut egui::Ui, keymap: &Keymap, colors: &crate::Colors) {
                 ui.end_row();
             }
         });
+}
+
+/// `Iv1abc…xyz`: enough to tell two client ids apart on one line.
+fn short_client_id(id: &str) -> String {
+    if id.len() <= 14 {
+        return id.to_string();
+    }
+    format!("{}…{}", &id[..10], &id[id.len() - 4..])
 }

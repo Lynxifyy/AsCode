@@ -300,13 +300,17 @@ impl State {
             return Action::None;
         }
         let mut action = Action::None;
+        // The dialog was a fixed 400px wide, which overflows a phone held in
+        // portrait; keep it inside the window minus a margin.
+        let width = (ctx.content_rect().width() - 48.0).clamp(240.0, 400.0);
         egui::Window::new("GitHub")
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(width)
+            .max_width(width + 24.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_width(400.0);
+                ui.set_width(width - 8.0);
                 if let Some(account) = self.account().cloned() {
                     ui.horizontal(|ui| {
                         let (rect, _) =
