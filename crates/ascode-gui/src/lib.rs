@@ -309,7 +309,7 @@ pub fn startup_app(cc: &eframe::CreationContext<'_>) -> Box<dyn eframe::App> {
 pub mod android_ime {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static IME_PX: AtomicU32 = AtomicU32::new(0);
