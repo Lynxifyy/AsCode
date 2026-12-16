@@ -670,6 +670,30 @@ mod tests {
         assert_eq!(client_id(Some("  ")).as_deref(), Some(DEFAULT_CLIENT_ID));
     }
 
+    /// Talks to GitHub, so it is opt-in: `cargo test -p ascode-auth -- --ignored`.
+    #[test]
+    #[ignore = "needs network access"]
+    fn the_device_flow_starts_against_github() {
+        let code = device_code(DEFAULT_CLIENT_ID).expect("GitHub should hand out a device code");
+        assert_eq!(code.user_code.len(), 9, "codes look like 1234-ABCD");
+        assert!(code
+            .verification_uri
+            .starts_with("https://github.com/login/device"));
+        assert!(code.interval >= 5);
+        assert!(code.expires_in > 60);
+    }
+
+    /// Proves the pasted-token path: `GITHUB_TOKEN=… cargo test -p ascode-auth -- --ignored`.
+    #[test]
+    #[ignore = "needs a token in GITHUB_TOKEN"]
+    fn a_personal_access_token_resolves_to_an_account() {
+        let Ok(token) = std::env::var("GITHUB_TOKEN") else {
+            panic!("set GITHUB_TOKEN to run this");
+        };
+        let account = fetch_account(&token).expect("the token should resolve");
+        assert!(!account.login.is_empty());
+    }
+
     #[test]
     fn client_secret_is_optional_and_prefers_the_environment() {
         if BUILD_CLIENT_SECRET.is_some() {

@@ -25,7 +25,8 @@ android/             Gradle project that packages libascode_android.so
 ## Build
 
 ```bash
-cargo test --workspace        # 208 unit tests
+cargo test --workspace        # 212 unit tests
+cargo test -p ascode-auth -- --ignored   # talks to GitHub (device code, token)
 cargo run -p ascode-gui       # desktop workbench
 cargo run -p ascode-cli -- info README.md
 ```
