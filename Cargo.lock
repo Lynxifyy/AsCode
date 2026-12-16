@@ -232,6 +232,9 @@ version = "0.3.0"
 [[package]]
 name = "ascode-scm"
 version = "0.3.0"
+dependencies = [
+ "flate2",
+]
 
 [[package]]
 name = "ascode-syntax"

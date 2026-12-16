@@ -404,3 +404,371 @@ fn blame_parser_skips_headers_and_keeps_content() {
     assert_eq!(lines[1].line, 2);
     assert_eq!(lines[1].text, "let x = 1;");
 }
+
+// ------------------------------------------------------------- native backend
+//
+// These run the pure-Rust reader against repositories written by real git, and
+// check the answers agree. `NativeRepo` is used directly because `Repo` prefers
+// the binary whenever one is on PATH.
+
+mod native_backend {
+    use super::*;
+    use std::process::Command;
+    use crate::native::NativeRepo;
+
+    fn native(fixture: &Fixture) -> NativeRepo {
+        NativeRepo::open(&fixture.dir)
+    }
+
+    fn status_paths(fixture: &Fixture, native: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let status = if native {
+            native_repo(fixture).status().expect("native status")
+        } else {
+            fixture.repo.status().expect("git status")
+        };
+        (
+            Fixture::paths(&status.staged),
+            Fixture::paths(&status.unstaged),
+            Fixture::paths(&status.untracked),
+        )
+    }
+
+    fn native_repo(fixture: &Fixture) -> NativeRepo {
+        native(fixture)
+    }
+
+    fn branch_and_counts(fixture: &Fixture) -> Vec<(String, String, bool)> {
+        let mut out: Vec<(String, String, bool)> = native(fixture)
+            .branches()
+            .expect("native branches")
+            .into_iter()
+            .map(|branch| (branch.name, branch.head, branch.current))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn status_matches_git() {
+        let fixture = Fixture::new("native-status");
+        fixture.write("kept.txt", "one\n");
+        fixture.write("changed.txt", "before\n");
+        fixture.write("gone.txt", "bye\n");
+        fixture.write(".gitignore", "target/\n*.log\n");
+        fixture.commit_all("initial");
+
+        fixture.write("changed.txt", "after\n");
+        fixture.write("added.txt", "new\n");
+        fs::remove_file(fixture.dir.join("gone.txt")).expect("delete");
+        fixture.write("target/build.out", "ignored\n");
+        fixture.write("debug.log", "ignored\n");
+        fixture.write("src/staged.rs", "fn staged() {}\n");
+        fixture.git(&["add", "src/staged.rs"]);
+
+        assert_eq!(status_paths(&fixture, true), status_paths(&fixture, false));
+
+        let (staged, unstaged, untracked) = status_paths(&fixture, true);
+        assert_eq!(staged, vec!["src/staged.rs".to_string()]);
+        assert!(unstaged.contains(&"changed.txt".to_string()));
+        assert!(unstaged.contains(&"gone.txt".to_string()));
+        assert!(untracked.contains(&"added.txt".to_string()));
+        assert!(!untracked.iter().any(|path| path.contains("target")));
+        assert!(!untracked.iter().any(|path| path.ends_with(".log")));
+    }
+
+    #[test]
+    fn log_and_branches_match_git() {
+        let fixture = Fixture::new("native-log");
+        fixture.write("a.txt", "1\n");
+        fixture.commit_all("first");
+        fixture.write("a.txt", "2\n");
+        fixture.commit_all("second");
+        fixture.git(&["branch", "feature"]);
+
+        let native_log = native(&fixture).log(10).expect("native log");
+        let git_log = fixture.git(&["log", "--format=%h%x00%s"]);
+        let expected: Vec<(String, String)> = git_log
+            .lines()
+            .map(|line| {
+                let (hash, subject) = line.split_once('\0').expect("hash and subject");
+                (hash.to_string(), subject.to_string())
+            })
+            .collect();
+        let got: Vec<(String, String)> = native_log
+            .into_iter()
+            .map(|commit| (commit.hash, commit.subject))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(native(&fixture).current_branch().unwrap(), "main");
+
+        let branches = native(&fixture).branches().expect("branches");
+        let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
+        assert!(names.contains(&"main"));
+        assert!(names.contains(&"feature"));
+        assert!(branches.iter().find(|b| b.name == "main").unwrap().current);
+    }
+
+    #[test]
+    fn reads_objects_from_a_packfile() {
+        let fixture = Fixture::new("native-pack");
+        for index in 0..5 {
+            fixture.write("file.txt", &format!("line {index}\n"));
+            fixture.commit_all(&format!("commit {index}"));
+        }
+        fixture.git(&["gc", "--aggressive", "--prune=now"]);
+        // The loose objects are gone; only the pack can answer.
+        let objects = fixture.dir.join(".git/objects");
+        assert!(fs::read_dir(objects.join("info")).is_ok());
+
+        let log = native(&fixture).log(10).expect("log from pack");
+        assert_eq!(log.len(), 5);
+        assert_eq!(log[0].subject, "commit 4");
+
+        fixture.write("file.txt", "changed\n");
+        let status = native(&fixture).status().expect("status from pack");
+        assert_eq!(Fixture::paths(&status.unstaged), vec!["file.txt".to_string()]);
+    }
+
+    #[test]
+    fn diff_counts_match_numstat() {
+        let fixture = Fixture::new("native-diff");
+        let before: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        fixture.write("file.txt", &before);
+        fixture.commit_all("base");
+
+        let after = before
+            .replace("line 3\n", "line three\n")
+            .replace("line 10\n", "line ten\nline ten and a half\n");
+        fixture.write("file.txt", &after);
+
+        let diff = native(&fixture).diff(Some("file.txt"), false).expect("diff");
+        let numstat = fixture.git(&["diff", "--numstat", "--", "file.txt"]);
+        let mut parts = numstat.split_whitespace();
+        let added: u32 = parts.next().unwrap().parse().unwrap();
+        let removed: u32 = parts.next().unwrap().parse().unwrap();
+        assert_eq!(diff.added(), added, "added lines");
+        assert_eq!(diff.removed(), removed, "removed lines");
+    }
+
+    #[test]
+    fn staged_diff_matches_git() {
+        let fixture = Fixture::new("native-staged-diff");
+        fixture.write("a.txt", "alpha\nbeta\n");
+        fixture.write("b.txt", "keep\n");
+        fixture.commit_all("base");
+        fixture.write("a.txt", "alpha\nbeta\ngamma\n");
+        fixture.git(&["add", "a.txt"]);
+
+        let diff = native(&fixture).diff(None, true).expect("staged diff");
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].display_path(), "a.txt");
+        assert_eq!(diff.added(), 1);
+    }
+
+    #[test]
+    fn staging_and_committing_produce_a_repo_git_accepts() {
+        let fixture = Fixture::new("native-commit");
+        fixture.write("a.txt", "one\n");
+        fixture.commit_all("base");
+
+        fixture.write("a.txt", "one\ntwo\n");
+        fixture.write("b.txt", "brand new\n");
+        let repo = native(&fixture);
+        repo.stage(&["a.txt".to_string(), "b.txt".to_string()])
+            .expect("stage");
+
+        let porcelain = fixture.git(&["status", "--porcelain"]);
+        assert_eq!(porcelain.trim(), "M  a.txt\nA  b.txt");
+
+        let hash = repo.commit("native commit", false).expect("commit");
+        assert_eq!(hash.len(), 7);
+
+        let porcelain = fixture.git(&["status", "--porcelain"]);
+        assert!(porcelain.trim().is_empty(), "work tree clean: {porcelain}");
+        assert_eq!(fixture.git(&["log", "-1", "--format=%s"]).trim(), "native commit");
+        let files = fixture.git(&["show", "--name-only", "--format=", "HEAD"]);
+        let mut names: Vec<&str> = files.lines().filter(|l| !l.trim().is_empty()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.txt", "b.txt"]);
+        // git itself can read the object we wrote
+        assert_eq!(
+            fixture.git(&["cat-file", "-p", "HEAD:a.txt"]),
+            "one\ntwo\n"
+        );
+    }
+
+    /// Path lengths that land on every residue modulo eight: the index pads
+    /// entries to eight bytes, and getting that wrong makes git reject the
+    /// whole file.
+    #[test]
+    fn index_stays_readable_by_git_for_every_path_length() {
+        let fixture = Fixture::new("native-index-align");
+        let repo = native(&fixture);
+        let mut paths = Vec::new();
+        for length in 1..=20 {
+            let name: String = std::iter::repeat('n').take(length).collect();
+            fixture.write(&name, "x\n");
+            paths.push(name);
+        }
+        repo.stage(&paths).expect("stage");
+        let listed = fixture.git(&["ls-files"]);
+        assert_eq!(listed.lines().count(), 20, "{listed}");
+        let porcelain = fixture.git(&["status", "--porcelain"]);
+        assert!(porcelain.lines().all(|line| line.starts_with("A  ")), "{porcelain}");
+        repo.commit("many names", false).expect("commit");
+        assert!(fixture.git(&["status", "--porcelain"]).trim().is_empty());
+        assert_eq!(fixture.git(&["ls-tree", "-r", "--name-only", "HEAD"]).lines().count(), 20);
+    }
+
+    #[test]
+    fn unstage_and_discard_restore_the_work_tree() {
+        let fixture = Fixture::new("native-unstage");
+        fixture.write("a.txt", "keep\n");
+        fixture.commit_all("base");
+        fixture.write("a.txt", "changed\n");
+        fixture.write("loose.txt", "delete me\n");
+
+        native(&fixture).stage(&["a.txt".to_string()]).expect("stage");
+        native(&fixture)
+            .unstage(&["a.txt".to_string()])
+            .expect("unstage");
+        assert_eq!(fixture.git(&["diff", "--name-only"]).trim(), "a.txt");
+
+        native(&fixture)
+            .discard(&["a.txt".to_string()], &["loose.txt".to_string()])
+            .expect("discard");
+        assert_eq!(fixture.read("a.txt"), "keep\n");
+        assert!(!fixture.dir.join("loose.txt").exists());
+        assert!(fixture.git(&["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
+    fn show_and_commit_files_follow_the_history() {
+        let fixture = Fixture::new("native-show");
+        fixture.write("a.txt", "one\n");
+        fixture.commit_all("first");
+        fixture.write("a.txt", "one\ntwo\n");
+        fixture.write("b.txt", "bee\n");
+        let short = fixture.commit_all("second");
+
+        let repo = native(&fixture);
+        let files = repo.commit_files(&short).expect("commit files");
+        let mut names: Vec<&str> = files.iter().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.txt", "b.txt"]);
+
+        let diff = repo.show(&short, Some("a.txt")).expect("show");
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.added(), 1);
+        assert_eq!(diff.removed(), 0);
+    }
+
+    #[test]
+    fn amend_keeps_a_single_parent() {
+        let fixture = Fixture::new("native-amend");
+        fixture.write("a.txt", "one\n");
+        fixture.commit_all("first");
+        fixture.write("a.txt", "two\n");
+        native(&fixture).stage(&["a.txt".to_string()]).expect("stage");
+        native(&fixture).commit("amended", true).expect("amend");
+        let parents = fixture.git(&["rev-list", "--count", "HEAD"]);
+        assert_eq!(parents.trim(), "1");
+        assert_eq!(fixture.git(&["log", "-1", "--format=%s"]).trim(), "amended");
+    }
+
+    #[test]
+    fn remote_url_comes_from_the_config() {
+        let fixture = Fixture::new("native-remote");
+        fixture.git(&["remote", "add", "origin", "https://github.com/example/repo.git"]);
+        assert_eq!(
+            native(&fixture).remote_url().as_deref(),
+            Some("https://github.com/example/repo.git")
+        );
+    }
+
+    #[test]
+    fn init_creates_a_repository_git_can_use() {
+        let root = std::env::temp_dir().join(format!("ascode-init-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("dir");
+        NativeRepo::init(&root).expect("init");
+        assert!(root.join(".git/HEAD").is_file());
+
+        let repo = NativeRepo::open(&root);
+        assert_eq!(repo.current_branch().unwrap(), "main");
+        fs::write(root.join("hello.txt"), "hi\n").expect("write");
+        repo.stage(&["hello.txt".to_string()]).expect("stage");
+        repo.commit("first", false).expect("commit");
+
+        // Real git agrees this is a repository with one commit on main.
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .env("LC_ALL", "C")
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "main");
+        assert_eq!(git(&["log", "--format=%s"]).trim(), "first");
+        assert!(git(&["status", "--porcelain"]).trim().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branches_can_be_created_and_checked_out() {
+        let fixture = Fixture::new("native-branches");
+        fixture.write("a.txt", "main version\n");
+        fixture.commit_all("base");
+        fixture.write("b.txt", "only on the feature branch\n");
+        fixture.commit_all("feature work");
+        fixture.git(&["branch", "feature"]);
+        // Undo the second commit on main.
+        fixture.git(&["reset", "--hard", "HEAD~1"]);
+
+        let repo = native(&fixture);
+        assert_eq!(fixture.read("a.txt"), "main version\n");
+        repo.checkout("feature").expect("checkout feature");
+        assert_eq!(repo.current_branch().unwrap(), "feature");
+        assert!(fixture.dir.join("b.txt").is_file());
+        assert!(fixture.git(&["status", "--porcelain"]).trim().is_empty());
+
+        repo.checkout("main").expect("checkout main");
+        assert!(!fixture.dir.join("b.txt").exists());
+        assert!(fixture.git(&["status", "--porcelain"]).trim().is_empty());
+
+        repo.create_branch("from-native").expect("create branch");
+        let names = fixture.git(&["branch", "--format=%(refname:short)"]);
+        assert!(names.lines().any(|line| line == "from-native"));
+    }
+
+    #[test]
+    fn checkout_refuses_to_clobber_local_changes() {
+        let fixture = Fixture::new("native-checkout-dirty");
+        fixture.write("a.txt", "one\n");
+        fixture.commit_all("base");
+        fixture.git(&["branch", "other"]);
+        fixture.write("a.txt", "unsaved\n");
+        let error = native(&fixture).checkout("other").expect_err("refused");
+        assert!(error.to_string().contains("commit or discard"));
+        assert_eq!(fixture.read("a.txt"), "unsaved\n");
+    }
+
+    #[test]
+    fn ignored_directories_are_pruned() {
+        let fixture = Fixture::new("native-ignores");
+        fixture.write(".gitignore", "node_modules/\nbuild\n");
+        fixture.write("src/main.rs", "fn main() {}\n");
+        fixture.commit_all("base");
+        fixture.write("node_modules/left-pad/index.js", "x\n");
+        fixture.write("build/out.o", "x\n");
+        fixture.write("src/other.rs", "fn other() {}\n");
+        let status = native(&fixture).status().expect("status");
+        assert_eq!(
+            Fixture::paths(&status.untracked),
+            vec!["src/other.rs".to_string()]
+        );
+    }
+}

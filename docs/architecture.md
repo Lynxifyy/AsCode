@@ -68,6 +68,29 @@ the Android surface can consume the same theme.
   \w \d`) so Android needs no external engine.
 - `parse_git_status` reads `git status --porcelain=v1 -z`.
 
+## Source control
+
+`ascode-scm` has two backends behind the same `Repo` API:
+
+- **git binary.** Every call runs `git` (`status --porcelain=v2 -z`, `diff`,
+  `log`, `stash`, `blame`, `push`). This is the desktop path.
+- **native.** Android ships no git and cross-compiling libgit2 into the APK
+  would drag in a C library, so `ascode-scm/src/native` reads and writes the
+  on-disk format directly: SHA-1 object ids, loose objects with zlib, packfiles
+  with their `.idx` (including `OFS_DELTA`/`REF_DELTA` chains), the index
+  (v2/v3, with the eight-byte entry padding git insists on), refs and
+  `packed-refs`, `.gitignore` matching, and commit/tree writing. Diffs are
+  Myers with three lines of context, parsed by the same `diff::parse` the
+  binary path uses.
+
+Which one runs is decided once per process by `has_git_binary()`. Status,
+diffs, staging, unstage, commit, amend, branches, checkout, history, `show` and
+`git init` all work without a binary; stash, blame, push, pull and clone report
+`GitError::Unsupported` and the Source control view disables those buttons with
+a hover explaining why. The native backend is tested against real git: repos
+written by git are read, and repos written natively are handed back to
+`git status`, `git fsck` and `git log` in `crates/ascode-scm/src/tests.rs`.
+
 ## LSP
 
 `FrameReader` decodes `Content-Length` frames incrementally; `Transport` is a

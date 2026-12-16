@@ -783,6 +783,9 @@ pub struct EditorApp {
     terminal_filter: AnsiFilter,
     terminal_output: String,
     terminal_input: String,
+    /// Set when the terminal is opened or tapped, so the input takes the
+    /// keyboard without a pixel-accurate tap on a one-line field.
+    terminal_autofocus: bool,
     trees: Vec<(PathBuf, TreeEntry)>,
     root: PathBuf,
     /// Every root of the workspace; `root` is the first.
@@ -1030,6 +1033,7 @@ impl EditorApp {
             terminal_filter: AnsiFilter::default(),
             terminal_output: String::new(),
             terminal_input: String::new(),
+            terminal_autofocus: false,
             trees: Vec::new(),
             root: root.clone(),
             folders,
@@ -1362,6 +1366,7 @@ impl EditorApp {
                 self.panel = true;
                 self.panel_tab = PanelTab::Terminal;
                 self.ensure_terminal();
+                self.terminal_autofocus = true;
             }
             "workbench.action.closeActiveEditor" => self.close_tab(self.active + 1),
             "workbench.action.closeAllEditors" => {
@@ -2177,11 +2182,23 @@ impl EditorApp {
     /// Run one source-control action, then refresh the view from git. Every
     /// git mutation funnels through here so the sidebar can never drift.
     fn apply_scm_action(&mut self, action: scm::Action) {
+        if matches!(action, scm::Action::Init) {
+            match ascode_scm::Repo::init(&self.root) {
+                Ok(repo) => {
+                    self.scm = scm::ScmState::from_repo(&self.root, Some(repo));
+                    self.status = "Initialized a git repository".into();
+                }
+                Err(error) => self.status = format!("git init failed: {error}"),
+            }
+            return;
+        }
         let Some(repo) = self.scm.repo.clone() else {
             self.status = "This workspace is not a git repository".into();
             return;
         };
         let result: Result<String, String> = (|| match action {
+            // Handled above, before this match needed a repository.
+            scm::Action::Init => Ok(String::new()),
             scm::Action::Stage(paths) => {
                 let count = paths.len();
                 repo.stage(&paths).map_err(|e| e.to_string())?;
@@ -2507,15 +2524,17 @@ impl EditorApp {
             return;
         }
         let colors = self.colors;
-        let default_width = if ctx.content_rect().width() < 900.0 {
-            230.0
-        } else {
-            280.0
-        };
+        let screen = ctx.content_rect().width();
+        let default_width: f32 = if screen < 900.0 { 230.0 } else { 280.0 };
+        // A view with one long unbreakable line (the Run view's help text)
+        // used to stretch the panel to most of a phone screen; clamp it to the
+        // window instead of a fixed 520.
+        let max_width = (screen * 0.55).clamp(220.0, 520.0);
         egui::SidePanel::left("side-bar")
             .resizable(true)
-            .default_width(default_width)
-            .width_range(180.0..=520.0)
+            .default_width(default_width.min(max_width))
+            .width_range(180.0..=max_width)
+            .max_width(max_width)
             .frame(egui::Frame::NONE.fill(colors.side_bar))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -4036,6 +4055,7 @@ impl EditorApp {
                         self.panel_tab = tab;
                         if tab == PanelTab::Terminal {
                             self.ensure_terminal();
+                            self.terminal_autofocus = true;
                         }
                     }
                 }
@@ -4199,7 +4219,7 @@ impl EditorApp {
                 }
                 PanelTab::Terminal => {
                     self.poll_terminal();
-                    egui::ScrollArea::vertical()
+                    let out = egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .max_height(130.0)
                         .auto_shrink([false, false])
@@ -4213,15 +4233,31 @@ impl EditorApp {
                                 .selectable(true),
                             );
                         });
+                    // On a phone the one-line field is a hard target; tapping
+                    // anywhere in the scrollback focuses it instead.
+                    let hit = ui.interact(
+                        out.inner_rect,
+                        egui::Id::new("terminal-scrollback"),
+                        egui::Sense::click(),
+                    );
+                    if hit.clicked() {
+                        self.terminal_autofocus = true;
+                    }
+                    let mut send = false;
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("$").size(12.0).color(colors.muted));
-                        let response = ui.add(
+                        let response = ui.add_sized(
+                            [ui.available_width() - 4.0, 26.0],
                             egui::TextEdit::singleline(&mut self.terminal_input)
                                 .hint_text("shell command")
                                 .font(egui::FontId::monospace(12.0))
                                 .desired_width(f32::INFINITY),
                         );
+                        if self.terminal_autofocus {
+                            response.request_focus();
+                            self.terminal_autofocus = false;
+                        }
                         if response.has_focus() {
                             let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
                             let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
@@ -4230,19 +4266,20 @@ impl EditorApp {
                             } else if down {
                                 self.recall_history(1);
                             }
-                        }
-                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let line = std::mem::take(&mut self.terminal_input);
-                            if !line.trim().is_empty() {
-                                self.history.push(line.clone());
-                                self.history_cursor = None;
-                            }
-                            if let Some(session) = self.terminal.as_mut() {
-                                let _ = session.send_line(&line);
-                            }
-                            response.request_focus();
+                            send = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         }
                     });
+                    if send {
+                        let line = std::mem::take(&mut self.terminal_input);
+                        if !line.trim().is_empty() {
+                            self.history.push(line.clone());
+                            self.history_cursor = None;
+                        }
+                        if let Some(session) = self.terminal.as_mut() {
+                            let _ = session.send_line(&line);
+                        }
+                        self.terminal_autofocus = true;
+                    }
                 }
             }
         });

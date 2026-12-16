@@ -1,12 +1,18 @@
 //! Git source control: status, diffs, commits, branches and stashes.
 //!
-//! Everything goes through the `git` binary. Linking libgit2 would put a C
-//! library between the editor and every status refresh, and it would have to be
-//! cross-compiled into the APK; shelling out to the user's own git keeps the
-//! binary small and gives exactly the behaviour they already know.
+//! Everything goes through the `git` binary when there is one. Linking libgit2
+//! would put a C library between the editor and every status refresh, and it
+//! would have to be cross-compiled into the APK; shelling out to the user's own
+//! git keeps the binary small and gives exactly the behaviour they already
+//! know.
+//!
+//! Android has no `git`, so the same operations fall back to `native`, a
+//! pure-Rust reader and writer for the on-disk format. Network operations
+//! (fetch, push, clone) and blame still need the binary.
 
 mod blame;
 mod diff;
+mod native;
 mod status;
 
 pub use blame::BlameLine;
@@ -16,6 +22,7 @@ pub use status::{ChangeKind, FileChange, Status};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub enum GitError {
@@ -27,6 +34,8 @@ pub enum GitError {
         stderr: String,
     },
     Parse(String),
+    /// The operation needs a `git` binary, which this platform does not have.
+    Unsupported(&'static str),
 }
 
 impl fmt::Display for GitError {
@@ -49,6 +58,10 @@ impl fmt::Display for GitError {
                 }
             }
             GitError::Parse(m) => write!(f, "unexpected git output: {m}"),
+            GitError::Unsupported(what) => write!(
+                f,
+                "{what} needs a git binary, which this platform does not have"
+            ),
         }
     }
 }
@@ -83,15 +96,41 @@ pub struct Stash {
     pub message: String,
 }
 
-/// A repository on disk. Cheap to clone; every call runs git.
+/// A repository on disk. Cheap to clone; every call runs git, or the native
+/// reader when there is no binary.
 #[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
 }
 
+/// Whether a `git` binary can be run here. Probed once per process.
+fn git_binary() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        Command::new("git")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
+}
+
+/// True when the platform has a usable `git`; the UI uses it to explain which
+/// actions are unavailable.
+pub fn has_git_binary() -> bool {
+    git_binary()
+}
+
 impl Repo {
     /// Walk up from `start` looking for a work tree.
     pub fn discover(start: &Path) -> Option<Repo> {
+        if !git_binary() {
+            return native::NativeRepo::discover(start).map(|repo| Repo {
+                root: repo.root().to_path_buf(),
+            });
+        }
         let out = Command::new("git")
             .args(["-c", "core.quotepath=false", "rev-parse", "--show-toplevel"])
             .current_dir(start)
@@ -119,6 +158,10 @@ impl Repo {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn native(&self) -> native::NativeRepo {
+        native::NativeRepo::open(&self.root)
     }
 
     /// Path relative to the work tree, for display and pathspecs.
@@ -163,6 +206,9 @@ impl Repo {
     }
 
     pub fn status(&self) -> Result<Status, GitError> {
+        if !git_binary() {
+            return self.native().status();
+        }
         let bytes = self.git_bytes(&[
             "status",
             "--porcelain=v2",
@@ -174,6 +220,9 @@ impl Repo {
     }
 
     pub fn current_branch(&self) -> Result<String, GitError> {
+        if !git_binary() {
+            return self.native().current_branch();
+        }
         let name = self.git_line(&["rev-parse", "--abbrev-ref", "HEAD"])?;
         Ok(if name == "HEAD" {
             "detached".to_string()
@@ -183,6 +232,9 @@ impl Repo {
     }
 
     pub fn branches(&self) -> Result<Vec<Branch>, GitError> {
+        if !git_binary() {
+            return self.native().branches();
+        }
         let out = self.git(&[
             "for-each-ref",
             "--format=%(refname:short)%00%(objectname:short)%00%(upstream:short)%00%(HEAD)",
@@ -211,16 +263,33 @@ impl Repo {
     }
 
     pub fn checkout(&self, name: &str) -> Result<(), GitError> {
+        if !git_binary() {
+            return self.native().checkout(name);
+        }
         self.git(&["checkout", name])?;
         Ok(())
     }
 
+    /// Create a repository in `root` without needing a git binary.
+    pub fn init(root: &Path) -> Result<Repo, GitError> {
+        native::NativeRepo::init(root)?;
+        Ok(Repo {
+            root: root.to_path_buf(),
+        })
+    }
+
     pub fn create_branch(&self, name: &str) -> Result<(), GitError> {
+        if !git_binary() {
+            return self.native().create_branch(name);
+        }
         self.git(&["checkout", "-b", name])?;
         Ok(())
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<Commit>, GitError> {
+        if !git_binary() {
+            return self.native().log(limit);
+        }
         let count = format!("-n{}", limit.max(1));
         let out = self.git(&["log", &count, "--format=%h%x00%an%x00%at%x00%s"])?;
         let mut commits = Vec::new();
@@ -237,6 +306,9 @@ impl Repo {
     }
 
     pub fn diff(&self, path: Option<&str>, staged: bool) -> Result<Diff, GitError> {
+        if !git_binary() {
+            return self.native().diff(path, staged);
+        }
         let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-U3"];
         if staged {
             args.push("--cached");
@@ -251,6 +323,9 @@ impl Repo {
 
     /// Diff of a commit against its parent, optionally limited to one path.
     pub fn show(&self, rev: &str, path: Option<&str>) -> Result<Diff, GitError> {
+        if !git_binary() {
+            return self.native().show(rev, path);
+        }
         let mut args = vec![
             "show",
             "--format=",
@@ -268,6 +343,9 @@ impl Repo {
     }
 
     pub fn stage(&self, paths: &[String]) -> Result<(), GitError> {
+        if !git_binary() {
+            return self.native().stage(paths);
+        }
         if paths.is_empty() {
             return Ok(());
         }
@@ -278,6 +356,9 @@ impl Repo {
     }
 
     pub fn unstage(&self, paths: &[String]) -> Result<(), GitError> {
+        if !git_binary() {
+            return self.native().unstage(paths);
+        }
         if paths.is_empty() {
             return Ok(());
         }
@@ -289,6 +370,9 @@ impl Repo {
 
     /// Throw away work tree changes. Untracked files are deleted.
     pub fn discard(&self, tracked: &[String], untracked: &[String]) -> Result<(), GitError> {
+        if !git_binary() {
+            return self.native().discard(tracked, untracked);
+        }
         if !tracked.is_empty() {
             let mut args = vec!["restore", "--"];
             args.extend(tracked.iter().map(|p| p.as_str()));
@@ -303,6 +387,9 @@ impl Repo {
     }
 
     pub fn commit(&self, message: &str, amend: bool) -> Result<String, GitError> {
+        if !git_binary() {
+            return self.native().commit(message, amend);
+        }
         if message.trim().is_empty() {
             return Err(GitError::Parse("empty commit message".into()));
         }
@@ -315,6 +402,9 @@ impl Repo {
     }
 
     pub fn stash_push(&self, message: Option<&str>) -> Result<(), GitError> {
+        if !git_binary() {
+            return Err(GitError::Unsupported("Stashing"));
+        }
         let mut args = vec!["stash", "push", "--include-untracked"];
         if let Some(message) = message {
             args.push("-m");
@@ -325,6 +415,9 @@ impl Repo {
     }
 
     pub fn stash_list(&self) -> Result<Vec<Stash>, GitError> {
+        if !git_binary() {
+            return Ok(Vec::new());
+        }
         let out = self.git(&["stash", "list", "--format=%gd%x00%s"])?;
         let mut stashes = Vec::new();
         for line in out.lines().filter(|l| !l.trim().is_empty()) {
@@ -338,18 +431,27 @@ impl Repo {
     }
 
     pub fn stash_pop(&self, index: usize) -> Result<(), GitError> {
+        if !git_binary() {
+            return Err(GitError::Unsupported("Popping a stash"));
+        }
         let reference = format!("stash@{{{index}}}");
         self.git(&["stash", "pop", &reference])?;
         Ok(())
     }
 
     pub fn blame(&self, path: &str) -> Result<Vec<BlameLine>, GitError> {
+        if !git_binary() {
+            return Err(GitError::Unsupported("Blame"));
+        }
         let out = self.git(&["blame", "--line-porcelain", "--", path])?;
         Ok(blame::parse(&out))
     }
 
     /// `(ahead, behind)` relative to the upstream, when one is configured.
     pub fn ahead_behind(&self) -> Option<(u32, u32)> {
+        if !git_binary() {
+            return None;
+        }
         let out = self
             .git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
             .ok()?;
@@ -361,6 +463,9 @@ impl Repo {
 
     /// The URL of `origin`, if the repository has one.
     pub fn remote_url(&self) -> Option<String> {
+        if !git_binary() {
+            return self.native().remote_url();
+        }
         self.git(&["remote", "get-url", "origin"])
             .ok()
             .map(|out| out.trim().to_string())
@@ -370,6 +475,9 @@ impl Repo {
     /// Push the current branch. When `url` is given it is used for this one
     /// command only, so a token never lands in `.git/config`.
     pub fn push(&self, url: Option<&str>) -> Result<String, GitError> {
+        if !git_binary() {
+            return Err(GitError::Unsupported("Pushing"));
+        }
         let branch = self.current_branch()?;
         let mut args = vec!["push".to_string(), "--set-upstream".to_string()];
         match url {
@@ -386,6 +494,9 @@ impl Repo {
 
     /// Fast-forward the current branch from its upstream.
     pub fn pull(&self) -> Result<String, GitError> {
+        if !git_binary() {
+            return Err(GitError::Unsupported("Pulling"));
+        }
         let branch = self.current_branch()?;
         self.git(&["pull", "--ff-only"])?;
         Ok(format!("Pulled {branch}"))
@@ -393,6 +504,9 @@ impl Repo {
 
     /// `git clone <url>` into `into`, returning the new directory.
     pub fn clone(url: &str, into: &Path) -> Result<PathBuf, GitError> {
+        if !git_binary() {
+            return Err(GitError::Unsupported("Cloning"));
+        }
         let name = url
             .trim_end_matches('/')
             .rsplit('/')
@@ -418,6 +532,9 @@ impl Repo {
 
     /// The files a commit touched, for the timeline list.
     pub fn commit_files(&self, rev: &str) -> Result<Vec<String>, GitError> {
+        if !git_binary() {
+            return self.native().commit_files(rev);
+        }
         let out = self.git(&["show", "--name-only", "--format=", rev])?;
         Ok(out
             .lines()

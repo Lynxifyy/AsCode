@@ -13,6 +13,7 @@ crates/
   ascode-lsp         Language Server Protocol client (framing, diagnostics)
   ascode-workspace   documents, file tree, literal/regex search, git status
   ascode-terminal    PTY sessions
+  ascode-scm         source control: git binary, plus a pure-Rust reader for Android
   ascode-ext         extension manifests, activation events, extension host
   ascode-ui          layout, tabs, viewport, hit-testing, minimap models
   ascode-platform    paths, atomic writes, clipboard, Android storage

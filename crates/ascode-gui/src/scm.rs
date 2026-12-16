@@ -32,6 +32,8 @@ pub enum Action {
     Push,
     Pull,
     Refresh,
+    /// Create `.git` in the workspace root.
+    Init,
 }
 
 /// A read-only diff shown in the editor area.
@@ -66,7 +68,10 @@ pub struct ScmState {
 
 impl ScmState {
     pub fn new(root: &Path) -> Self {
-        let repo = Repo::discover(root);
+        Self::from_repo(root, Repo::discover(root))
+    }
+
+    pub fn from_repo(_root: &Path, repo: Option<Repo>) -> Self {
         let mut state = ScmState {
             repo,
             status: Status::default(),
@@ -211,17 +216,20 @@ fn change_row(
         }
     }
     let mut offset = 0.0;
+    // Phones have no hover, so the row buttons are painted (and tappable) all
+    // the time there; on desktop they stay out of the way until needed.
+    let always_visible = cfg!(target_os = "android");
     for (id, glyph) in trailing {
         let button = egui::Rect::from_center_size(
             egui::Pos2::new(rect.right() - 14.0 - offset, rect.center().y),
-            egui::Vec2::splat(18.0),
+            egui::Vec2::splat(if always_visible { 22.0 } else { 18.0 }),
         );
         let hit = ui.interact(
             button,
             egui::Id::new((id, &change.path)),
             egui::Sense::click(),
         );
-        let show = response.hovered() || hit.hovered();
+        let show = always_visible || response.hovered() || hit.hovered();
         if show {
             ui.painter().rect_filled(button, 3.0, colors.active);
             ui.painter().text(
@@ -235,7 +243,7 @@ fn change_row(
         if hit.clicked() {
             clicked = Some(*id);
         }
-        offset += 22.0;
+        offset += if always_visible { 26.0 } else { 22.0 };
     }
     if clicked.is_none() && response.clicked() {
         clicked = Some("open");
@@ -256,12 +264,18 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
             );
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new("Open a folder inside a git work tree to use source control.")
-                    .size(11.0)
-                    .color(colors.muted),
+                egui::RichText::new(
+                    "Sources, diffs and history work best inside a repository.",
+                )
+                .size(11.0)
+                .color(colors.muted),
             );
+            ui.add_space(10.0);
+            if ui.button("Initialize Repository").clicked() {
+                action = Some(Action::Init);
+            }
         });
-        return None;
+        return action;
     }
 
     // Branch bar.
@@ -339,41 +353,60 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
     ui.horizontal(|ui| {
         ui.add_space(10.0);
         let enabled = !state.message.trim().is_empty() && !state.status.staged.is_empty();
+        // Full-width on a phone: the commit button is the primary action here,
+        // and a row of four labels does not fit at 400 px.
+        let width = ui.available_width() - 10.0;
         if ui
-            .add_enabled(enabled, egui::Button::new("✓ Commit"))
-            .on_disabled_hover_text("Stage something and write a message first")
+            .add_enabled_ui(enabled, |ui| {
+                ui.add_sized([width, 32.0], egui::Button::new("✓ Commit"))
+                    .on_disabled_hover_text("Stage something and write a message first")
+            })
+            .inner
             .clicked()
         {
             action = Some(Action::Commit);
         }
-        ui.checkbox(&mut state.amend, "Amend");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut state.amend, "Amend");
+            // Stashing and sync go through the git binary, which Android does
+            // not ship; status, staging and commits work either way.
+            let binary = ascode_scm::has_git_binary();
             if ui
-                .small_button("Stash")
-                .on_hover_text("Stash all changes")
+                .add_enabled(binary, egui::Button::new("Stash").small())
+                .on_hover_text(if binary {
+                    "Stash all changes"
+                } else {
+                    "Stashing needs a git binary, which this platform does not have"
+                })
                 .clicked()
             {
                 action = Some(Action::Stash);
             }
             let signed_in = state.signed_in;
             if ui
-                .add_enabled(signed_in, egui::Button::new("⬆ Push").small())
-                .on_hover_text(if signed_in {
+                .add_enabled(signed_in && binary, egui::Button::new("⬆ Push").small())
+                .on_hover_text(if !signed_in {
+                    "Sign in to GitHub from the Accounts menu to push"
+                } else if binary {
                     "Push the current branch with your GitHub token"
                 } else {
-                    "Sign in to GitHub from the Accounts menu to push"
+                    "Pushing needs a git binary, which this platform does not have"
                 })
                 .clicked()
             {
                 action = Some(Action::Push);
             }
             if ui
-                .add_enabled(signed_in, egui::Button::new("⬇ Pull").small())
-                .on_hover_text(if signed_in {
+                .add_enabled(signed_in && binary, egui::Button::new("⬇ Pull").small())
+                .on_hover_text(if !signed_in {
+                    "Sign in to GitHub from the Accounts menu to pull"
+                } else if binary {
                     "Fast-forward from the upstream"
                 } else {
-                    "Sign in to GitHub from the Accounts menu to pull"
+                    "Pulling needs a git binary, which this platform does not have"
                 })
                 .clicked()
             {
