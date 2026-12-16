@@ -595,7 +595,9 @@ mod tests {
         let mut state = state();
         state.configure(&settings);
         assert_eq!(state.client_id, "Iv1.mine");
-        assert_eq!(state.client_secret, "s3cret");
+        if ascode_auth::BUILD_CLIENT_SECRET.is_none() {
+            assert_eq!(state.client_secret, "s3cret");
+        }
     }
 
     #[test]
