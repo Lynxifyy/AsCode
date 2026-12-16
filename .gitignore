@@ -25,3 +25,6 @@
 # Local agent workspace state
 .agents/
 nohup.out
+
+# Showcase video is published as a release asset, not committed
+docs/showcase/*.mp4

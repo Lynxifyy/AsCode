@@ -89,6 +89,17 @@ nothing to configure.
 The token is stored in `auth.json` (0600) under the app's config directory and
 `ascode-scm` uses it for HTTPS push and pull.
 
+## Showcase
+
+One minute on a phone, recorded on an emulated Android 15 device: first-run
+wizard, the workbench, the Rust editor, workspace search, the test explorer, the
+projects view, settings and the theme picker.
+
+[![AsCode on Android](docs/showcase/poster.png)](https://github.com/Lynxifyy/AsCode/releases/download/v0.3.0/ascode-showcase.mp4)
+
+[Download the video](https://github.com/Lynxifyy/AsCode/releases/download/v0.3.0/ascode-showcase.mp4)
+(1080×1920, 60 s, 9.4 MB).
+
 ## Releases
 
 The latest release is `v0.3.0`: `ascode-0.3.0-arm64.apk` and
