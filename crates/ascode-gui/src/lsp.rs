@@ -284,6 +284,27 @@ impl LspManager {
 }
 
 /// Default servers, overridden by `lsp.servers` in settings.
+/// One language server entry for the Extensions view.
+pub struct ServerInfo {
+    pub language: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Every configured server, ordered by language.
+pub fn server_specs(settings: &ascode_config::Settings) -> Vec<ServerInfo> {
+    let mut specs: Vec<ServerInfo> = configured_servers(settings)
+        .into_iter()
+        .map(|(language, spec)| ServerInfo {
+            language,
+            command: spec.command,
+            args: spec.args,
+        })
+        .collect();
+    specs.sort_by(|a, b| a.language.cmp(&b.language));
+    specs
+}
+
 fn configured_servers(settings: &ascode_config::Settings) -> HashMap<String, ServerSpec> {
     let mut specs: HashMap<String, ServerSpec> = HashMap::new();
     let defaults: &[(&str, &str, &[&str])] = &[

@@ -10,3 +10,4 @@ repository = "https://github.com/Lynxifyy/AsCode"
 
 [dependencies]
 ascode-text = { path = "../ascode-text" }
+serde_json = { workspace = true }

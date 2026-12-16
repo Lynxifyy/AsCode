@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use ascode_text::TextBuffer;
 
+pub mod projects;
+pub use projects::{Folder, ProjectInfo, RecentProjects, WorkspaceFile};
+
 #[derive(Debug)]
 pub struct Document {
     pub uri: String,

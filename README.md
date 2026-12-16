@@ -25,7 +25,7 @@ android/             Gradle project that packages libascode_android.so
 ## Build
 
 ```bash
-cargo test --workspace        # 101 unit tests
+cargo test --workspace        # 208 unit tests
 cargo run -p ascode-gui       # desktop workbench
 cargo run -p ascode-cli -- info README.md
 ```
@@ -53,7 +53,11 @@ uploads `AsCode-debug-apk`; the artifact contains `lib/arm64-v8a` and
 The window is rebuilt from VS Code's own layout rather than approximated:
 title bar with the nine menus, the centred command/search box and the window
 controls; activity bar with Explorer, Search, Source control, Run, Extensions,
-Account and Settings; resizable explorer with `OPEN EDITORS` and the file tree;
+Account and Settings; a Run and Debug view that reads `Cargo.toml`,
+`package.json`, `go.mod` and `manage.py` (plus `run.configurations`) and streams
+the process output into the panel; an Extensions view that reports every
+language server, whether its binary is on `PATH`, and lets the command be
+overridden into `lsp.servers`; resizable explorer with `OPEN EDITORS` and the file tree;
 editor tabs with the blue active indicator and close buttons; breadcrumbs;
 the editor itself with gutter, current-line highlight, selection and multi-cursor
 carets; a VS Code status bar (remote, branch, problems, cursor position, indent,

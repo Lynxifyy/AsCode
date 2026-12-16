@@ -27,6 +27,8 @@ ascode-terminal = { path = "../ascode-terminal" }
 ascode-scm = { path = "../ascode-scm" }
 ascode-lsp = { path = "../ascode-lsp" }
 ascode-ui = { path = "../ascode-ui" }
+ascode-testing = { path = "../ascode-testing" }
+ascode-auth = { path = "../ascode-auth" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }

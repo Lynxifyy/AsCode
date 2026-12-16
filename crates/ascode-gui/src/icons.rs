@@ -29,6 +29,13 @@ pub enum Icon {
     Warning,
     Feedback,
     Refresh,
+    Flask,
+    Folder,
+    Play,
+    Stop,
+    Check,
+    Github,
+    Sparkle,
 }
 
 struct Pen<'a> {
@@ -230,6 +237,67 @@ pub fn paint(painter: &eframe::egui::Painter, rect: Rect, icon: Icon, color: Col
             pen.dot(5.8, 6.6, 0.85);
             pen.dot(10.2, 6.6, 0.85);
             pen.path(&[(5.4, 9.6), (8.0, 11.6), (10.6, 9.6)], false);
+        }
+        Icon::Flask => {
+            pen.line(6.2, 2.2, 9.8, 2.2);
+            pen.line(6.6, 2.2, 6.6, 6.4);
+            pen.line(9.4, 2.2, 9.4, 6.4);
+            pen.path(
+                &[
+                    (6.6, 6.4),
+                    (3.4, 12.4),
+                    (3.9, 13.4),
+                    (12.1, 13.4),
+                    (12.6, 12.4),
+                    (9.4, 6.4),
+                ],
+                false,
+            );
+            pen.line(4.6, 10.4, 11.4, 10.4);
+        }
+        Icon::Folder => {
+            pen.path(
+                &[
+                    (1.6, 4.4),
+                    (6.2, 4.4),
+                    (7.4, 6.2),
+                    (14.4, 6.2),
+                    (14.4, 13.0),
+                    (1.6, 13.0),
+                ],
+                true,
+            );
+        }
+        Icon::Play => {
+            pen.path(&[(5.0, 3.0), (12.6, 8.0), (5.0, 13.0)], true);
+        }
+        Icon::Stop => {
+            pen.path(&[(4.6, 4.6), (11.4, 4.6), (11.4, 11.4), (4.6, 11.4)], true);
+        }
+        Icon::Check => {
+            pen.path(&[(3.2, 8.6), (6.6, 11.8), (12.8, 4.6)], false);
+        }
+        Icon::Github => {
+            pen.ring(8.0, 8.0, 6.4);
+            pen.path(
+                &[
+                    (4.6, 12.6),
+                    (4.6, 9.4),
+                    (5.6, 8.2),
+                    (10.4, 8.2),
+                    (11.4, 9.4),
+                ],
+                false,
+            );
+            pen.ring(6.0, 6.2, 0.9);
+            pen.ring(10.0, 6.2, 0.9);
+        }
+        Icon::Sparkle => {
+            pen.line(8.0, 2.0, 8.0, 14.0);
+            pen.line(2.0, 8.0, 14.0, 8.0);
+            pen.line(4.2, 4.2, 11.8, 11.8);
+            pen.line(11.8, 4.2, 4.2, 11.8);
+            pen.ring(8.0, 8.0, 2.2);
         }
         Icon::Refresh => {
             // Three quarters of a circle plus an arrowhead, the usual glyph.

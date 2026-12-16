@@ -11,7 +11,8 @@ mod theme;
 mod token;
 
 pub use languages::{
-    all_language_ids, language_for_id, language_for_path, make_language, LanguageId,
+    all_language_ids, language_for_id, language_for_path, language_id_for_path, make_language,
+    LanguageId,
 };
 pub use theme::{Theme, ThemeKind, TokenStyle};
 pub use token::{LineState, Token, TokenKind, TokenizedLine};
@@ -151,3 +152,7 @@ mod tests {
         assert!(theme.style(TokenKind::Keyword).color.starts_with('#'));
     }
 }
+
+mod detect;
+
+pub use detect::{detect, detect_content, Detection, Source as DetectionSource};

@@ -129,10 +129,52 @@ impl Theme {
             .unwrap_or_else(|| TokenStyle::new(&self.foreground))
     }
 
+    /// A deep blue variant of the dark theme, for long sessions at night.
+    pub fn midnight() -> Self {
+        let mut theme = Theme::dark();
+        theme.name = "AsCode Midnight".into();
+        theme.background = "#0d1117".into();
+        theme.foreground = "#c9d1d9".into();
+        theme.selection = "#1f3a5f".into();
+        theme.line_highlight = "#ffffff08".into();
+        theme.gutter = "#6e7681".into();
+        theme.minimap = "#0d1117".into();
+        theme.status_bar = "#1f6feb".into();
+        theme.accent = "#1f6feb".into();
+        theme
+    }
+
+    /// Maximum-contrast dark, for bright rooms and small screens.
+    pub fn high_contrast() -> Self {
+        let mut theme = Theme::dark();
+        theme.name = "AsCode High Contrast".into();
+        theme.background = "#000000".into();
+        theme.foreground = "#ffffff".into();
+        theme.selection = "#1a4d8f".into();
+        theme.line_highlight = "#ffffff14".into();
+        theme.gutter = "#b8b8b8".into();
+        theme.minimap = "#000000".into();
+        theme.status_bar = "#0f4c9c".into();
+        theme.accent = "#0f4c9c".into();
+        theme
+    }
+
+    /// Every theme the picker offers, in menu order.
+    pub fn all() -> Vec<Theme> {
+        vec![
+            Theme::dark(),
+            Theme::midnight(),
+            Theme::light(),
+            Theme::high_contrast(),
+        ]
+    }
+
     /// Resolve a named theme, falling back to dark.
     pub fn by_name(name: &str) -> Self {
         match name {
             "light" | "AsCode Light" => Theme::light(),
+            "AsCode Midnight" | "midnight" => Theme::midnight(),
+            "AsCode High Contrast" | "high-contrast" => Theme::high_contrast(),
             _ => Theme::dark(),
         }
     }

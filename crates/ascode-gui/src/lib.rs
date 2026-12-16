@@ -3,12 +3,23 @@
 //! crates (`ascode-text`, `ascode-syntax`, `ascode-workspace`, ...), which is
 //! what keeps both targets at feature parity.
 
+mod accounts;
 mod chrome;
 mod completion;
 mod editing;
+mod extensions;
 mod icons;
 mod lsp;
+mod projects;
+mod run;
 mod scm;
+mod settings_view;
+mod splash;
+mod testing;
+mod walkthrough;
+mod wizard;
+
+pub(crate) use chrome::Colors;
 
 use std::path::{Path, PathBuf};
 
@@ -71,6 +82,7 @@ enum PaletteMode {
     References,
     CodeActions,
     Rename,
+    Themes,
 }
 
 /// In-app file browser. Android has no OS file dialog and scoped storage
@@ -80,15 +92,29 @@ struct Browser {
     entries: Vec<(PathBuf, String, bool)>,
     new_name: String,
     focus_new: bool,
+    purpose: BrowserPurpose,
+}
+
+/// What the file dialog is for: opening a file, or choosing a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserPurpose {
+    OpenFile,
+    AddFolder,
+    OpenFolder,
 }
 
 impl Browser {
     fn open(dir: PathBuf) -> Self {
+        Self::with_purpose(dir, BrowserPurpose::OpenFile)
+    }
+
+    fn with_purpose(dir: PathBuf, purpose: BrowserPurpose) -> Self {
         let mut browser = Browser {
             dir,
             entries: Vec::new(),
             new_name: String::new(),
             focus_new: false,
+            purpose,
         };
         browser.refresh();
         browser
@@ -127,28 +153,40 @@ struct OpenDocument {
     tokens: Vec<TokenizedLine>,
     highlight_job: LayoutJob,
     dirty: bool,
+    /// Set once the user picks a language by hand; automatic detection stops
+    /// second-guessing them from then on.
+    language_explicit: bool,
 }
 
 impl OpenDocument {
     fn new(path: &Path, text: &str) -> Self {
         let uri = ascode_platform::path_to_uri(path);
-        let language = Highlighter::for_path(&path.to_string_lossy())
-            .language_id()
-            .as_str()
-            .to_string();
+        let detection = ascode_syntax::detect(Some(&path.to_string_lossy()), text);
         let mut doc = OpenDocument {
             path: path.to_path_buf(),
             uri,
-            language,
+            language: detection.id.as_str().to_string(),
             text: text.to_string(),
             buffer: TextBuffer::new(text),
-            highlighter: Highlighter::for_path(&path.to_string_lossy()),
+            highlighter: Highlighter::new(ascode_syntax::language_for_id(detection.id)),
             tokens: Vec::new(),
             highlight_job: LayoutJob::default(),
             dirty: false,
+            language_explicit: false,
         };
         doc.rehighlight();
         doc
+    }
+
+    /// Switch the lexer for this buffer. Used by the status bar picker and by
+    /// content detection.
+    fn apply_language(&mut self, id: ascode_syntax::LanguageId) {
+        if id.as_str() == self.language {
+            return;
+        }
+        self.language = id.as_str().to_string();
+        self.highlighter = Highlighter::new(ascode_syntax::language_for_id(id));
+        self.rehighlight();
     }
 
     fn title(&self) -> String {
@@ -228,7 +266,7 @@ impl OpenDocument {
     }
 }
 
-fn parse_color(hex: &str) -> Option<Color32> {
+pub(crate) fn parse_color(hex: &str) -> Option<Color32> {
     let hex = hex.trim_start_matches('#');
     if hex.len() < 6 {
         return None;
@@ -524,13 +562,32 @@ pub struct EditorApp {
     status: String,
     sidebar: bool,
     panel: bool,
+    panel_maximized: bool,
     panel_tab: PanelTab,
     terminal: Option<Session>,
     terminal_filter: AnsiFilter,
     terminal_output: String,
     terminal_input: String,
-    tree: Option<TreeEntry>,
+    trees: Vec<(PathBuf, TreeEntry)>,
     root: PathBuf,
+    /// Every root of the workspace; `root` is the first.
+    folders: Vec<ascode_workspace::Folder>,
+    project_view: projects::State,
+    recent_projects: ascode_workspace::projects::RecentProjects,
+    testing: testing::State,
+    run: run::State,
+    extensions: extensions::State,
+    accounts: accounts::State,
+    splash: Option<splash::Splash>,
+    wizard: Option<wizard::Wizard>,
+    settings_tab: Option<settings_view::State>,
+    walkthrough: Option<walkthrough::Walkthrough>,
+    walkthrough_progress: walkthrough::Progress,
+    facts: walkthrough::Facts,
+    notifications: Vec<String>,
+    bell_open: bool,
+    dialog: Option<Dialog>,
+    feedback_text: String,
     search_query: String,
     search_results: Vec<ascode_workspace::SearchMatch>,
     cursor: Position,
@@ -561,6 +618,7 @@ pub struct EditorApp {
     output: Vec<String>,
     word_wrap: bool,
     pending_recent: Option<PathBuf>,
+    pending_folder: Option<PathBuf>,
     recent: Vec<PathBuf>,
     scm: scm::ScmState,
     diff_tab: Option<scm::DiffTab>,
@@ -568,11 +626,21 @@ pub struct EditorApp {
     lsp: lsp::LspManager,
     lsp_dirty: bool,
     lsp_change_at: Option<std::time::Instant>,
+    /// The active buffer changed and its language was never chosen by hand.
+    detect_pending: bool,
     lsp_epoch: u64,
     hover_card: Option<HoverCard>,
     signature_hint: Option<(String, std::time::Instant)>,
     completion_token: Option<u64>,
     code_actions: Vec<ascode_lsp::CodeAction>,
+}
+
+/// Small modal windows that are not the palette or the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    About,
+    Feedback,
+    Clone,
 }
 
 const TITLE_HEIGHT: f32 = 35.0;
@@ -589,6 +657,8 @@ enum Activity {
     Search,
     SourceControl,
     Run,
+    Testing,
+    Projects,
     Extensions,
 }
 
@@ -599,6 +669,8 @@ impl Activity {
             Activity::Search => "SEARCH",
             Activity::SourceControl => "SOURCE CONTROL",
             Activity::Run => "RUN AND DEBUG",
+            Activity::Testing => "TESTING",
+            Activity::Projects => "PROJECTS",
             Activity::Extensions => "EXTENSIONS",
         }
     }
@@ -609,6 +681,8 @@ impl Activity {
             Activity::Search => "Search",
             Activity::SourceControl => "Source Control",
             Activity::Run => "Run and Debug",
+            Activity::Testing => "Testing",
+            Activity::Projects => "Projects",
             Activity::Extensions => "Extensions",
         }
     }
@@ -619,6 +693,8 @@ impl Activity {
             Activity::Search => icons::Icon::Search,
             Activity::SourceControl => icons::Icon::SourceControl,
             Activity::Run => icons::Icon::Debug,
+            Activity::Testing => icons::Icon::Flask,
+            Activity::Projects => icons::Icon::Folder,
             Activity::Extensions => icons::Icon::Extensions,
         }
     }
@@ -687,6 +763,36 @@ impl EditorApp {
             seed_workspace(&root);
         }
         let settings_for_lsp = settings.clone();
+        let workspace = ascode_workspace::projects::open(&root);
+        let folders = workspace.folders.clone();
+        let mut recent_projects = ascode_workspace::projects::RecentProjects::from_json(
+            settings.get("workbench.recentProjects"),
+            12,
+        );
+        recent_projects.touch(&root);
+        let setup_complete = settings
+            .get_bool("workbench.setupComplete")
+            .unwrap_or(false);
+        let walkthrough_progress =
+            walkthrough::Progress::from_json(settings.get("workbench.walkthroughs"));
+        let config_dir = ascode_platform::PlatformPaths::resolve()
+            .settings_file()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.clone());
+        let accounts = accounts::State::new(config_dir);
+        let mut splash = splash::Splash::new();
+        splash.step(0.15, "Loading settings");
+        let wizard = if setup_complete {
+            None
+        } else {
+            Some(wizard::Wizard::new(
+                &settings.theme_name(),
+                settings.get_i64("editor.fontSize").unwrap_or(14),
+                settings.tab_size() as i64,
+                recent_projects.list(),
+            ))
+        };
         let mut app = EditorApp {
             settings,
             theme,
@@ -702,13 +808,31 @@ impl EditorApp {
             status: "Ready".into(),
             sidebar: true,
             panel: false,
+            panel_maximized: false,
             panel_tab: PanelTab::Problems,
             terminal: None,
             terminal_filter: AnsiFilter::default(),
             terminal_output: String::new(),
             terminal_input: String::new(),
-            tree: None,
+            trees: Vec::new(),
             root: root.clone(),
+            folders,
+            project_view: projects::State::new(recent_projects.clone()),
+            recent_projects,
+            testing: testing::State::default(),
+            run: run::State::default(),
+            extensions: extensions::State::default(),
+            accounts,
+            splash: Some(splash),
+            wizard,
+            settings_tab: None,
+            walkthrough: None,
+            walkthrough_progress,
+            facts: walkthrough::Facts::default(),
+            notifications: Vec::new(),
+            bell_open: false,
+            dialog: None,
+            feedback_text: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
             cursor: Position::ZERO,
@@ -739,6 +863,7 @@ impl EditorApp {
             output: Vec::new(),
             word_wrap: false,
             pending_recent: None,
+            pending_folder: None,
             recent,
             scm: scm::ScmState::new(&root),
             diff_tab: None,
@@ -746,6 +871,7 @@ impl EditorApp {
             lsp: lsp::LspManager::new(&root, &settings_for_lsp),
             lsp_dirty: false,
             lsp_change_at: None,
+            detect_pending: false,
             lsp_epoch: 0,
             hover_card: None,
             signature_hint: None,
@@ -754,6 +880,9 @@ impl EditorApp {
         };
         app.refresh_tree();
         app.open_welcome();
+        if let Some(splash) = app.splash.as_mut() {
+            splash.step(1.0, "Ready");
+        }
         app
     }
 
@@ -778,7 +907,44 @@ impl EditorApp {
             excludes: self.settings.file_excludes(),
             ..Default::default()
         };
-        self.tree = file_tree(&self.root, &options).ok();
+        self.trees = self
+            .folders
+            .iter()
+            .filter_map(|folder| {
+                file_tree(&folder.path, &options)
+                    .ok()
+                    .map(|tree| (folder.path.clone(), tree))
+            })
+            .collect();
+    }
+
+    /// Replace the workspace with a single folder.
+    fn open_folder(&mut self, path: &Path) {
+        let workspace = ascode_workspace::projects::open(path);
+        self.apply_workspace(workspace);
+    }
+
+    fn apply_workspace(&mut self, workspace: ascode_workspace::WorkspaceFile) {
+        let Some(first) = workspace.folders.first() else {
+            return;
+        };
+        self.root = first.path.clone();
+        self.folders = workspace.folders.clone();
+        self.trees.clear();
+        self.refresh_tree();
+        self.project_view.refresh(&self.folders);
+        self.testing.refresh(&self.root);
+        self.scm = scm::ScmState::new(&self.root);
+        self.lsp = lsp::LspManager::new(&self.root, &self.settings.clone());
+        self.recent_projects.touch(&self.root);
+        self.project_view.recent.touch(&self.root);
+        self.remember_setting("workbench.recentProjects", self.recent_projects.to_json());
+        self.facts.project_opened = true;
+    }
+
+    fn remember_setting(&mut self, key: &str, value: serde_json::Value) {
+        self.settings.set(key, value);
+        save_settings(&self.settings);
     }
 
     /// Record a file in the recent list, most recent first.
@@ -918,6 +1084,61 @@ impl EditorApp {
             "workbench.view.scm" | "scm.refreshAll" => self.menu_action("view.sourceControl"),
             "workbench.view.run" => self.menu_action("view.run"),
             "workbench.view.extensions" => self.menu_action("view.extensions"),
+            "workbench.view.testing" => self.menu_action("view.testing"),
+            "workbench.view.projects" => self.menu_action("view.projects"),
+            "test.runAll" => {
+                let root = self.root.clone();
+                self.testing.start_all(&root);
+                self.panel = true;
+                self.panel_tab = PanelTab::Output;
+            }
+            "test.refresh" => {
+                let root = self.root.clone();
+                self.testing.refresh(&root);
+                self.notify("Tests rescanned");
+            }
+            "test.stop" => self.testing.stop(),
+            "scm.push" => {
+                self.show_activity(Activity::SourceControl);
+                self.apply_scm_action(scm::Action::Push);
+            }
+            "scm.pull" => {
+                self.show_activity(Activity::SourceControl);
+                self.apply_scm_action(scm::Action::Pull);
+            }
+            "workbench.action.accounts" => self.open_accounts(),
+            "workbench.action.githubSignIn" => {
+                self.accounts.dialog = true;
+                self.accounts.start_device_flow();
+            }
+            "workbench.action.about" => self.open_about(),
+            "workbench.action.feedback" => self.dialog = Some(Dialog::Feedback),
+            "workbench.action.showWelcome" => self.open_welcome(),
+            "workbench.action.openSettings" => self.open_settings_tab(),
+            "workbench.action.selectTheme" => self.open_theme_palette(),
+            "workbench.action.files.addFolder" => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::AddFolder));
+            }
+            "workbench.action.files.openFolder" => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::OpenFolder));
+            }
+            "workbench.action.files.openWorkspace" => {
+                let file = self.root.join(ascode_workspace::projects::WORKSPACE_FILE);
+                match ascode_workspace::WorkspaceFile::load(&file) {
+                    Ok(workspace) => self.apply_workspace(workspace),
+                    Err(error) => self.notify(format!("Could not open workspace: {error}")),
+                }
+            }
+            "workbench.action.files.saveWorkspace" => self.save_workspace(),
+            "workbench.action.openWalkthrough" => self.open_palette(PaletteMode::Commands),
+            "workbench.action.openGlobalKeybindings" => {
+                self.open_settings_tab();
+                if let Some(state) = self.settings_tab.as_mut() {
+                    state.page = settings_view::Page::Shortcuts;
+                }
+            }
             "scm.refresh" | "scm.commit" | "scm.stash" => self.menu_action(id),
             "workbench.action.toggleSidebarVisibility" => self.sidebar = !self.sidebar,
             "workbench.action.togglePanel" => self.panel = !self.panel,
@@ -1108,9 +1329,18 @@ impl EditorApp {
                 .chain(self.root_files())
                 .collect(),
             PaletteMode::GotoLine => Vec::new(),
-            PaletteMode::Language => ascode_syntax::all_language_ids()
+            PaletteMode::Language => {
+                std::iter::once(("__auto".to_string(), "Auto Detect".to_string()))
+                    .chain(
+                        ascode_syntax::all_language_ids()
+                            .into_iter()
+                            .map(|id| (id.as_str().to_string(), id.display().to_string())),
+                    )
+                    .collect()
+            }
+            PaletteMode::Themes => Theme::all()
                 .into_iter()
-                .map(|id| (id.as_str().to_string(), id.display().to_string()))
+                .map(|theme| (theme.name.clone(), theme.name))
                 .collect(),
             PaletteMode::Symbols
             | PaletteMode::References
@@ -1127,7 +1357,7 @@ impl EditorApp {
 
     fn root_files(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        if let Some(tree) = &self.tree {
+        for (_, tree) in &self.trees {
             collect_files(tree, &mut out, 200);
         }
         out
@@ -1407,8 +1637,23 @@ impl EditorApp {
                 self.open_palette(PaletteMode::Files);
                 ui.close();
             }
-            if menu_item(ui, "Open Folder...", "") {
-                self.browser = Some(Browser::open(self.root.clone()));
+            if menu_item(ui, "Open Folder...", "Ctrl+K Ctrl+O") {
+                self.browser = Some(Browser::with_purpose(
+                    self.root.clone(),
+                    BrowserPurpose::OpenFolder,
+                ));
+                ui.close();
+            }
+            if menu_item(ui, "Open Workspace...", "") {
+                self.menu_action("workbench.action.files.openWorkspace");
+                ui.close();
+            }
+            if menu_item(ui, "Add Folder to Workspace...", "") {
+                self.menu_action("workbench.action.files.addFolder");
+                ui.close();
+            }
+            if menu_item(ui, "Save Workspace", "") {
+                self.menu_action("workbench.action.files.saveWorkspace");
                 ui.close();
             }
             ui.separator();
@@ -1479,6 +1724,8 @@ impl EditorApp {
                 ("Search", "view.search"),
                 ("Source Control", "view.sourceControl"),
                 ("Run", "view.run"),
+                ("Testing", "view.testing"),
+                ("Projects", "view.projects"),
                 ("Extensions", "view.extensions"),
             ] {
                 if menu_item(ui, label, "") {
@@ -1553,18 +1800,44 @@ impl EditorApp {
                 ui.close();
             }
         });
+        ui.menu_button("Preferences", |ui| {
+            for (label, shortcut, id) in [
+                ("Settings", "Ctrl+,", "workbench.action.openSettings"),
+                (
+                    "Keyboard Shortcuts",
+                    "Ctrl+K Ctrl+S",
+                    "workbench.action.openGlobalKeybindings",
+                ),
+                (
+                    "Color Theme...",
+                    "Ctrl+K Ctrl+T",
+                    "workbench.action.selectTheme",
+                ),
+                ("Accounts", "", "workbench.action.accounts"),
+                ("Sign in to GitHub", "", "workbench.action.githubSignIn"),
+            ] {
+                if menu_item(ui, label, shortcut) {
+                    self.menu_action(id);
+                    ui.close();
+                }
+            }
+        });
         ui.menu_button("Help", |ui| {
-            if menu_item(ui, "Welcome", "") {
-                self.menu_action("help.welcome");
-                ui.close();
-            }
-            if menu_item(ui, "Keyboard Shortcuts", "Ctrl+K Ctrl+S") {
-                self.status = "Keybindings live in the command palette (Ctrl+Shift+P)".into();
-                ui.close();
-            }
-            if menu_item(ui, "About AsCode", "") {
-                self.menu_action("help.about");
-                ui.close();
+            for (label, shortcut, id) in [
+                ("Welcome", "", "help.welcome"),
+                ("Walkthroughs...", "", "workbench.action.openWalkthrough"),
+                (
+                    "Keyboard Shortcuts",
+                    "Ctrl+K Ctrl+S",
+                    "workbench.action.openGlobalKeybindings",
+                ),
+                ("Provide Feedback", "", "workbench.action.feedback"),
+                ("About AsCode", "", "help.about"),
+            ] {
+                if menu_item(ui, label, shortcut) {
+                    self.menu_action(id);
+                    ui.close();
+                }
             }
         });
     }
@@ -1573,6 +1846,8 @@ impl EditorApp {
     fn menu_action(&mut self, id: &str) {
         match id {
             "file.new" => self.new_file(),
+            "git.clone" => self.dialog = Some(Dialog::Clone),
+            "file.openFolder" => self.menu_action("workbench.action.files.openFolder"),
             "view.explorer" => self.show_activity(Activity::Explorer),
             "view.search" => {
                 self.show_activity(Activity::Search);
@@ -1599,7 +1874,18 @@ impl EditorApp {
                 self.show_activity(Activity::SourceControl);
                 self.scm.refresh();
             }
-            "view.run" => self.show_activity(Activity::Run),
+            "view.testing" => {
+                self.show_activity(Activity::Testing);
+                self.testing.refresh(&self.root.clone());
+            }
+            "view.run" => {
+                self.show_activity(Activity::Run);
+                self.run.refresh(&self.root.clone(), &self.settings);
+            }
+            "view.projects" => {
+                self.show_activity(Activity::Projects);
+                self.project_view.refresh(&self.folders.clone());
+            }
             "view.extensions" => self.show_activity(Activity::Extensions),
             "view.problems" => {
                 self.panel = true;
@@ -1635,12 +1921,39 @@ impl EditorApp {
                     self.status = "This workspace has no README.md".into();
                 }
             }
-            "help.about" => {
-                self.status = format!(
-                    "AsCode {} - a Rust workbench for desktop and Android",
-                    VERSION
-                )
+            "help.about" | "workbench.action.about" => self.open_about(),
+            "workbench.action.feedback" => self.dialog = Some(Dialog::Feedback),
+            "workbench.action.accounts" => self.open_accounts(),
+            "workbench.action.githubSignIn" => {
+                self.accounts.dialog = true;
+                self.accounts.start_device_flow();
             }
+            "workbench.action.showWelcome" => self.open_welcome(),
+            "workbench.action.openWalkthrough" => self.open_palette(PaletteMode::Commands),
+            "workbench.action.selectTheme" => self.open_theme_palette(),
+            "workbench.action.openSettings" => self.open_settings_tab(),
+            "workbench.action.openGlobalKeybindings" => {
+                self.open_settings_tab();
+                if let Some(state) = self.settings_tab.as_mut() {
+                    state.page = settings_view::Page::Shortcuts;
+                }
+            }
+            "workbench.action.files.addFolder" => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::AddFolder));
+            }
+            "workbench.action.files.openFolder" => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::OpenFolder));
+            }
+            "workbench.action.files.openWorkspace" => {
+                let file = self.root.join(ascode_workspace::projects::WORKSPACE_FILE);
+                match ascode_workspace::WorkspaceFile::load(&file) {
+                    Ok(workspace) => self.apply_workspace(workspace),
+                    Err(error) => self.notify(format!("Could not open workspace: {error}")),
+                }
+            }
+            "workbench.action.files.saveWorkspace" => self.save_workspace(),
             other => self.run_command(other),
         }
     }
@@ -1718,6 +2031,19 @@ impl EditorApp {
                     Err(format!("{path} was deleted"))
                 }
             }
+            scm::Action::Push => {
+                let Some(token) = self.accounts.token() else {
+                    return Err("Sign in to GitHub to push".to_string());
+                };
+                let url = repo
+                    .remote_url()
+                    .ok_or_else(|| "This repository has no origin remote".to_string())?;
+                let target = ascode_auth::authenticated_remote(&url, &token);
+                repo.push(Some(&target))
+                    .map_err(|error| error.to_string())
+                    .inspect(|_| self.facts.commit_made = true)
+            }
+            scm::Action::Pull => repo.pull().map_err(|error| error.to_string()),
             scm::Action::Refresh => Ok(String::new()),
         })();
         self.scm.refresh();
@@ -1791,6 +2117,8 @@ impl EditorApp {
                     Activity::Search,
                     Activity::SourceControl,
                     Activity::Run,
+                    Activity::Testing,
+                    Activity::Projects,
                     Activity::Extensions,
                 ] {
                     let selected = self.activity == activity && self.sidebar;
@@ -1830,28 +2158,127 @@ impl EditorApp {
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(6.0);
-                    for (icon, label) in [
-                        (icons::Icon::Settings, "Manage"),
-                        (icons::Icon::Account, "Accounts"),
-                    ] {
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::Vec2::new(ACTIVITY_WIDTH, 42.0),
-                            egui::Sense::click(),
-                        );
-                        if response.hovered() {
-                            ui.painter().rect_filled(rect, 0.0, colors.hover);
+                    // Manage and Accounts are menus, not decorations.
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::Vec2::new(ACTIVITY_WIDTH, 42.0),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, colors.hover);
+                    }
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0)),
+                        icons::Icon::Account,
+                        colors.muted,
+                        1.2,
+                    );
+                    let mut account_action = None;
+                    egui::Popup::menu(&response).show(|ui| {
+                        ui.set_min_width(220.0);
+                        match self.accounts.account() {
+                            Some(account) => {
+                                ui.label(
+                                    egui::RichText::new(format!("Signed in as {}", account.login))
+                                        .size(12.0)
+                                        .color(colors.text),
+                                );
+                                if ui.button("Manage account…").clicked() {
+                                    account_action = Some("accounts");
+                                }
+                                if ui.button("Sign out of GitHub").clicked() {
+                                    account_action = Some("signout");
+                                }
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("No account signed in")
+                                        .size(12.0)
+                                        .color(colors.muted),
+                                );
+                                if ui.button("Sign in to GitHub…").clicked() {
+                                    account_action = Some("accounts");
+                                }
+                                if ui.button("Copy OAuth callback URL").clicked() {
+                                    account_action = Some("callback");
+                                }
+                            }
                         }
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0)),
-                            icon,
-                            colors.muted,
-                            1.2,
-                        );
-                        if response.clicked() {
-                            self.status = format!("{label} is not implemented yet");
+                    });
+                    response.on_hover_text("Accounts");
+                    if let Some(action) = account_action {
+                        match action {
+                            "signout" => {
+                                self.accounts.sign_out();
+                                self.facts.github_connected = false;
+                                self.notify("Signed out of GitHub");
+                            }
+                            "callback" => {
+                                ui.ctx().copy_text(ascode_auth::redirect_url());
+                                self.notify("OAuth callback URL copied");
+                            }
+                            _ => self.open_accounts(),
                         }
-                        response.on_hover_text(label);
+                    }
+
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::Vec2::new(ACTIVITY_WIDTH, 42.0),
+                        egui::Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, colors.hover);
+                    }
+                    icons::paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0)),
+                        icons::Icon::Settings,
+                        colors.muted,
+                        1.2,
+                    );
+                    let mut manage_action = None;
+                    egui::Popup::menu(&response).show(|ui| {
+                        ui.set_min_width(240.0);
+                        for (label, id) in [
+                            ("Command Palette…", "palette"),
+                            ("Settings", "settings"),
+                            ("Keyboard Shortcuts", "keybindings"),
+                            ("Themes", "themes"),
+                            ("Extensions", "extensions"),
+                            ("Welcome", "welcome"),
+                            ("Save Workspace", "save-workspace"),
+                            ("Check for Updates", "updates"),
+                            ("About AsCode", "about"),
+                            ("Provide Feedback", "feedback"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                manage_action = Some(id);
+                            }
+                        }
+                    });
+                    response.on_hover_text("Manage");
+                    if let Some(action) = manage_action {
+                        match action {
+                            "palette" => self.open_palette(PaletteMode::Commands),
+                            "settings" => self.open_settings_tab(),
+                            "keybindings" => {
+                                self.open_settings_tab();
+                                if let Some(state) = self.settings_tab.as_mut() {
+                                    state.page = settings_view::Page::Shortcuts;
+                                }
+                            }
+                            "themes" => self.open_theme_palette(),
+                            "extensions" => self.show_activity(Activity::Extensions),
+                            "welcome" => self.open_welcome(),
+                            "save-workspace" => self.save_workspace(),
+                            "updates" => {
+                                self.notify(format!(
+                                    "AsCode {VERSION} is the newest build in this channel"
+                                ));
+                            }
+                            "about" => self.open_about(),
+                            "feedback" => self.dialog = Some(Dialog::Feedback),
+                            _ => {}
+                        }
                     }
                 });
             });
@@ -1884,16 +2311,23 @@ impl EditorApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0);
-                        if chrome::icon_button(
+                        let response = chrome::icon_button(
                             ui,
                             icons::Icon::Ellipsis,
                             22.0,
                             colors.muted,
                             colors.hover,
-                        )
-                        .clicked()
-                        {
-                            self.status = "View actions are not implemented yet".into();
+                        );
+                        let mut action = None;
+                        egui::Popup::menu(&response).show(|ui| {
+                            for (label, id) in self.view_menu_items() {
+                                if ui.button(label).clicked() {
+                                    action = Some(id);
+                                }
+                            }
+                        });
+                        if let Some(id) = action {
+                            self.run_view_action(id);
                         }
                     });
                 });
@@ -1907,26 +2341,563 @@ impl EditorApp {
                     Activity::Explorer => self.explorer_view(ui),
                     Activity::Search => self.search_view(ui),
                     Activity::SourceControl => {
+                        self.scm.signed_in = self.accounts.credential.is_some();
                         self.scm.refresh_if_stale(std::time::Duration::from_secs(5));
                         let action = scm::view(ui, &mut self.scm, &colors);
                         if let Some(action) = action {
                             self.apply_scm_action(action);
                         }
                     }
-                    Activity::Run => empty_view(
-                        ui,
-                        colors,
-                        "No debug configurations.",
-                        "Run and Debug needs an adapter for this workspace.",
-                    ),
-                    Activity::Extensions => empty_view(
-                        ui,
-                        colors,
-                        "No extensions installed.",
-                        "Everything in AsCode is built in and written in Rust.",
-                    ),
+                    Activity::Run => {
+                        let root = self.root.clone();
+                        self.run.ensure_loaded(&root, &self.settings);
+                        let action = run::view(ui, &mut self.run, &root, &colors);
+                        self.apply_run_action(action);
+                    }
+                    Activity::Testing => {
+                        let root = self.root.clone();
+                        self.testing.ensure_loaded(&root);
+                        let action = testing::view(ui, &mut self.testing, &colors);
+                        self.apply_testing_action(action);
+                    }
+                    Activity::Projects => {
+                        let folders = self.folders.clone();
+                        self.project_view.ensure(&folders);
+                        let action = projects::view(ui, &mut self.project_view, &folders, &colors);
+                        self.apply_projects_action(action);
+                    }
+                    Activity::Extensions => {
+                        self.extensions.ensure_loaded(&self.settings);
+                        let action = extensions::view(ui, &mut self.extensions, &colors);
+                        self.apply_extensions_action(action);
+                    }
                 }
             });
+    }
+
+    /// Items in the side bar's `…` menu, per view.
+    fn view_menu_items(&self) -> Vec<(&'static str, &'static str)> {
+        match self.activity {
+            Activity::Explorer => vec![
+                ("New File…", "new-file"),
+                ("New Folder…", "new-folder"),
+                ("Refresh Explorer", "refresh"),
+                ("Add Folder to Workspace…", "add-folder"),
+                ("Save Workspace", "save-workspace"),
+                ("Collapse Folders", "collapse"),
+            ],
+            Activity::Search => vec![("Refresh Results", "refresh"), ("Clear Results", "clear")],
+            Activity::SourceControl => vec![
+                ("Refresh", "refresh"),
+                ("Commit Staged", "commit"),
+                ("Stash Changes", "stash"),
+            ],
+            Activity::Testing => vec![
+                ("Run All Tests", "run-all"),
+                ("Refresh Tests", "refresh"),
+                ("Clear Results", "clear"),
+            ],
+            Activity::Projects => vec![
+                ("Add Folder…", "add-folder"),
+                ("Save Workspace", "save-workspace"),
+                ("Refresh", "refresh"),
+            ],
+            Activity::Run | Activity::Extensions => {
+                vec![("Open Settings", "settings"), ("Show Welcome", "welcome")]
+            }
+        }
+    }
+
+    fn run_view_action(&mut self, id: &'static str) {
+        match id {
+            "new-file" => {
+                let root = self.root.clone();
+                self.create_entry(&root, false);
+            }
+            "new-folder" => {
+                let root = self.root.clone();
+                self.create_entry(&root, true);
+            }
+            "refresh" => {
+                self.refresh_tree();
+                self.project_view.refresh(&self.folders.clone());
+                self.testing.refresh(&self.root.clone());
+                self.notify("Refreshed");
+            }
+            "add-folder" => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::AddFolder));
+            }
+            "save-workspace" => self.save_workspace(),
+            "collapse" => {
+                self.status = "Folders collapsed".into();
+            }
+            "clear" => {
+                self.search_results.clear();
+                self.testing.results.clear();
+                self.notify("Cleared");
+            }
+            "commit" => self.run_command("scm.commit"),
+            "stash" => self.run_command("scm.stash"),
+            "run-all" => {
+                let root = self.root.clone();
+                self.testing.start_all(&root);
+            }
+            "settings" => self.open_settings_tab(),
+            "welcome" => self.open_welcome(),
+            _ => {}
+        }
+    }
+
+    fn apply_testing_action(&mut self, action: testing::Action) {
+        match action {
+            testing::Action::None => {}
+            testing::Action::Open { path, line } => {
+                self.open_path(&path);
+                self.goto_line(line);
+            }
+            testing::Action::Refreshed => {
+                let root = self.root.clone();
+                self.testing.refresh(&root);
+                self.notify("Tests rescanned");
+            }
+            testing::Action::RunAll => {
+                let root = self.root.clone();
+                self.testing.start_all(&root);
+                self.panel = true;
+                self.panel_tab = PanelTab::Output;
+            }
+            testing::Action::RunOne(index) => {
+                let root = self.root.clone();
+                self.testing.start_suite(&root, index);
+                self.panel = true;
+                self.panel_tab = PanelTab::Output;
+            }
+            testing::Action::Stop => self.testing.stop(),
+        }
+    }
+
+    fn apply_run_action(&mut self, action: run::Action) {
+        match action {
+            run::Action::None => {}
+            run::Action::Start(index) => {
+                let root = self.root.clone();
+                match self.run.start(&root, index) {
+                    Ok(()) => {
+                        self.panel = true;
+                        self.panel_tab = PanelTab::Output;
+                        self.output.push(format!(
+                            "Starting {} in {}",
+                            self.run
+                                .configs
+                                .get(index)
+                                .map(|config| config.command_line())
+                                .unwrap_or_default(),
+                            root.display()
+                        ));
+                    }
+                    Err(error) => self.notify(error),
+                }
+            }
+            run::Action::Stop => {
+                self.run.stop();
+                self.notify("Stopped");
+            }
+            run::Action::Refresh => {
+                let root = self.root.clone();
+                self.run.refresh(&root, &self.settings);
+                self.notify("Run configurations refreshed");
+            }
+        }
+    }
+
+    fn apply_extensions_action(&mut self, action: extensions::Action) {
+        match action {
+            extensions::Action::None => {}
+            extensions::Action::Refresh => {
+                self.extensions.refresh(&self.settings);
+                self.notify("Language servers re-checked");
+            }
+            extensions::Action::Save(edited) => {
+                let mut args = std::collections::BTreeMap::new();
+                for row in &self.extensions.rows {
+                    args.insert(row.language.clone(), row.args.clone());
+                }
+                let value = extensions::settings_value(&edited, &args);
+                let mut next = self.settings.clone();
+                next.set("lsp.servers", value);
+                self.apply_settings(next);
+                self.extensions.refresh(&self.settings);
+                self.lsp = lsp::LspManager::new(&self.root, &self.settings.clone());
+                self.notify("Server commands saved");
+            }
+        }
+    }
+
+    fn apply_projects_action(&mut self, action: projects::Action) {
+        match action {
+            projects::Action::None => {}
+            projects::Action::Open(path) => self.open_folder(&path),
+            projects::Action::AddFolder => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::AddFolder));
+            }
+            projects::Action::Remove(index) => {
+                if self.folders.len() > 1 && index < self.folders.len() {
+                    let removed = self.folders.remove(index);
+                    self.refresh_tree();
+                    self.project_view.refresh(&self.folders.clone());
+                    self.notify(format!("Removed {} from the workspace", removed.name));
+                }
+            }
+            projects::Action::SaveWorkspace => self.save_workspace(),
+            projects::Action::Forget(path) => {
+                self.recent_projects.remove(&path);
+                self.project_view.recent.remove(&path);
+                let value = self.recent_projects.to_json();
+                self.remember_setting("workbench.recentProjects", value);
+            }
+            projects::Action::Refresh => {
+                self.project_view.refresh(&self.folders.clone());
+            }
+        }
+    }
+
+    /// Open the settings tab, keeping the current file open.
+    fn open_settings_tab(&mut self) {
+        if self.settings_tab.is_none() {
+            self.settings_tab = Some(settings_view::State::new(&self.settings));
+        }
+        self.show_welcome = false;
+        self.walkthrough = None;
+        self.facts.settings_opened = true;
+    }
+
+    /// Background work: sign-in polling, test output, and repaints while
+    /// either is in flight.
+    fn pump_background(&mut self, ctx: &egui::Context) {
+        if let Some(outcome) = self.accounts.poll() {
+            match outcome {
+                Ok(credential) => {
+                    self.facts.github_connected = true;
+                    self.scm.signed_in = true;
+                    self.notify(format!(
+                        "Signed in to GitHub as {}",
+                        credential.account.login
+                    ));
+                }
+                Err(error) => self.notify(format!("GitHub sign-in failed: {error}")),
+            }
+        }
+        if self.accounts.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+        }
+        if self.run.is_running() {
+            self.run.poll(&mut self.output);
+            if self.panel_tab == PanelTab::Output {
+                self.panel = true;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if self.testing.is_running() {
+            self.testing.poll(&mut self.output);
+            if self.panel_tab == PanelTab::Output {
+                self.panel = true;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+    }
+
+    fn wizard_window(&mut self, ctx: &egui::Context) {
+        let Some(mut wizard) = self.wizard.take() else {
+            return;
+        };
+        let colors = self.colors;
+        match wizard.show(ctx, &colors) {
+            wizard::Action::None => self.wizard = Some(wizard),
+            wizard::Action::Cancel => {
+                self.settings
+                    .set("workbench.setupComplete", serde_json::Value::Bool(true));
+                save_settings(&self.settings);
+                self.notify("Setup skipped; the wizard is under Manage → Welcome");
+            }
+            wizard::Action::Finish(picked) => {
+                let mut next = self.settings.clone();
+                next.set(
+                    "workbench.colorTheme",
+                    serde_json::Value::String(picked.theme.clone()),
+                );
+                next.set("editor.fontSize", serde_json::Value::from(picked.font_size));
+                next.set("editor.tabSize", serde_json::Value::from(picked.tab_size));
+                next.set("editor.wordWrap", serde_json::Value::Bool(picked.word_wrap));
+                next.set("workbench.setupComplete", serde_json::Value::Bool(true));
+                self.apply_settings(next);
+                if let Some(folder) = picked.open_folder {
+                    self.open_folder(&folder);
+                }
+                self.notify("Setup complete");
+            }
+        }
+    }
+
+    fn accounts_window(&mut self, ctx: &egui::Context) {
+        let colors = self.colors;
+        match self.accounts.show(ctx, &colors) {
+            accounts::Action::None => {}
+            accounts::Action::SignedIn(credential) => {
+                self.facts.github_connected = true;
+                self.scm.signed_in = true;
+                self.notify(format!(
+                    "Signed in to GitHub as {}",
+                    credential.account.login
+                ));
+            }
+            accounts::Action::SignedOut => {
+                self.facts.github_connected = false;
+                self.scm.signed_in = false;
+                self.notify("Signed out of GitHub");
+            }
+            accounts::Action::Message(text) => self.notify(text),
+        }
+    }
+
+    fn notifications_window(&mut self, ctx: &egui::Context) {
+        if !self.bell_open {
+            return;
+        }
+        let colors = self.colors;
+        let screen = ctx.content_rect();
+        let mut open = true;
+        egui::Window::new("Notifications")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .default_pos(egui::pos2(
+                (screen.right() - 360.0).max(20.0),
+                screen.top() + TITLE_HEIGHT + 8.0,
+            ))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if self.notifications.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No notifications")
+                            .size(12.0)
+                            .color(colors.muted),
+                    );
+                }
+                for note in self.notifications.iter().rev().take(20) {
+                    ui.label(egui::RichText::new(note).size(12.0).color(colors.text));
+                }
+                ui.add_space(6.0);
+                if !self.notifications.is_empty() && ui.button("Clear all").clicked() {
+                    self.notifications.clear();
+                }
+            });
+        if !open {
+            self.bell_open = false;
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.dialog else {
+            return;
+        };
+        let colors = self.colors;
+        let mut close = false;
+        egui::Window::new(match dialog {
+            Dialog::About => "About AsCode",
+            Dialog::Feedback => "Provide Feedback",
+            Dialog::Clone => "Clone Git Repository",
+        })
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            match dialog {
+                Dialog::About => {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
+                        icons::mark(ui.painter(), rect);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("AsCode")
+                                    .size(20.0)
+                                    .color(colors.text)
+                                    .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("Version {VERSION}"))
+                                    .size(12.0)
+                                    .color(colors.muted),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "A workbench written in Rust: editor, terminal, source control, \
+                             language servers, tests and projects in one binary, on desktop and \
+                             Android from the same code.",
+                        )
+                        .size(12.5)
+                        .color(colors.text),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Workspace: {}\nConfig: {}",
+                            self.root.display(),
+                            ascode_platform::PlatformPaths::resolve()
+                                .settings_file()
+                                .display()
+                        ))
+                        .size(11.5)
+                        .color(colors.muted),
+                    );
+                }
+                Dialog::Clone => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "The repository is cloned into {}",
+                            self.root.display()
+                        ))
+                        .size(12.0)
+                        .color(colors.muted),
+                    );
+                    ui.add_space(6.0);
+                    let response = ui.add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::TextEdit::singleline(&mut self.feedback_text)
+                            .hint_text("https://github.com/owner/repository.git"),
+                    );
+                    let submitted = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.add_space(6.0);
+                    if (ui
+                        .add_enabled(
+                            !self.feedback_text.trim().is_empty(),
+                            egui::Button::new("Clone"),
+                        )
+                        .clicked()
+                        || submitted)
+                        && !self.feedback_text.trim().is_empty()
+                    {
+                        let url = self.feedback_text.trim().to_string();
+                        let root = self.root.clone();
+                        match ascode_scm::Repo::clone(&url, &root) {
+                            Ok(path) => {
+                                self.feedback_text.clear();
+                                close = true;
+                                self.open_folder(&path);
+                                self.notify(format!("Cloned into {}", path.display()));
+                            }
+                            Err(error) => self.notify(format!("Clone failed: {error}")),
+                        }
+                    }
+                }
+                Dialog::Feedback => {
+                    ui.label(
+                        egui::RichText::new("What went wrong, or what would help?")
+                            .size(12.5)
+                            .color(colors.muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.add_sized(
+                        [ui.available_width(), 90.0],
+                        egui::TextEdit::multiline(&mut self.feedback_text)
+                            .hint_text("Notes are written to feedback.txt in the config folder"),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.feedback_text.trim().is_empty(),
+                                egui::Button::new("Save note"),
+                            )
+                            .clicked()
+                        {
+                            let paths = ascode_platform::PlatformPaths::resolve();
+                            let file = paths.settings_file().with_file_name("feedback.txt");
+                            let text = format!(
+                                "{} {}\n{}\n",
+                                chrono_like_now(),
+                                VERSION,
+                                self.feedback_text.trim()
+                            );
+                            match std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&file)
+                                .and_then(|mut handle| {
+                                    use std::io::Write;
+                                    handle.write_all(text.as_bytes())
+                                }) {
+                                Ok(()) => {
+                                    self.notify(format!("Saved {}", file.display()));
+                                    self.feedback_text.clear();
+                                    close = true;
+                                }
+                                Err(error) => self.notify(format!("Could not save: {error}")),
+                            }
+                        }
+                        if ui.button("Open GitHub issues").clicked() {
+                            ascode_auth::open_browser(
+                                "https://github.com/Lynxifyy/AsCode/issues/new",
+                            );
+                        }
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.dialog = None;
+        }
+    }
+
+    fn persist_walkthrough_progress(&mut self) {
+        let value = self.walkthrough_progress.to_json();
+        self.remember_setting("workbench.walkthroughs", value);
+    }
+
+    /// Apply settings from the settings tab or the wizard: save, reload the
+    /// theme, and tell every open buffer to re-highlight.
+    fn apply_settings(&mut self, settings: Settings) {
+        save_settings(&settings);
+        self.settings = settings;
+        let theme = Theme::by_name(&self.settings.theme_name());
+        self.theme = theme.clone();
+        self.colors = chrome::Colors::for_dark(theme.kind == ascode_syntax::ThemeKind::Dark);
+        for doc in &mut self.open {
+            doc.rehighlight();
+        }
+        self.word_wrap = self.settings.get_bool("editor.wordWrap").unwrap_or(false);
+        self.needs_job = true;
+        self.notify("Settings saved");
+    }
+
+    fn open_walkthrough(&mut self, id: &str) {
+        if let Some(found) = walkthrough::catalog().into_iter().find(|w| w.id == id) {
+            self.walkthrough = Some(found);
+            self.show_welcome = false;
+        }
+    }
+
+    fn open_accounts(&mut self) {
+        self.accounts.dialog = true;
+    }
+
+    fn open_about(&mut self) {
+        self.dialog = Some(Dialog::About);
     }
 
     fn explorer_view(&mut self, ui: &mut egui::Ui) {
@@ -2058,17 +3029,45 @@ impl EditorApp {
                         }
                     });
                 });
-                if let Some(tree) = self.tree.clone() {
-                    let mut to_open = None;
-                    let mut context = None;
-                    let active_path = self.active_doc().map(|d| d.path.clone());
+                // One section per workspace folder; a single-folder workspace
+                // skips the extra header.
+                let multi = self.trees.len() > 1;
+                let mut to_open = None;
+                let mut context = None;
+                let active_path = self.active_doc().map(|d| d.path.clone());
+                for (folder, tree) in self.trees.clone() {
+                    if multi {
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+                            icons::paint(
+                                ui.painter(),
+                                rect,
+                                icons::Icon::Folder,
+                                colors.muted,
+                                1.0,
+                            );
+                            ui.add_space(2.0);
+                            let name = folder
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_uppercase())
+                                .unwrap_or_else(|| folder.display().to_string());
+                            ui.label(
+                                egui::RichText::new(name)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(colors.text),
+                            );
+                        });
+                    }
                     tree_node(ui, &tree, 0, &mut to_open, &active_path, &mut context);
-                    if let Some(path) = to_open {
-                        self.open_path(&path);
-                    }
-                    if let Some(path) = context {
-                        self.explorer_menu(ui, &path);
-                    }
+                }
+                if let Some(path) = to_open {
+                    self.open_path(&path);
+                }
+                if let Some(path) = context {
+                    self.explorer_menu(ui, &path);
                 }
             });
     }
@@ -2433,8 +3432,50 @@ impl EditorApp {
                     colors.muted,
                     1.0,
                 );
-                if response.clicked() {
-                    self.status = "Editor actions are not implemented yet".into();
+                let mut editor_action = None;
+                egui::Popup::menu(&response).show(|ui| {
+                    ui.set_min_width(230.0);
+                    for (index, doc) in self.open.iter().enumerate() {
+                        let marker = if index == self.active && !self.show_welcome {
+                            "● "
+                        } else {
+                            "   "
+                        };
+                        if ui.button(format!("{marker}{}", doc.title())).clicked() {
+                            editor_action = Some(("select", index));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Split Editor").clicked() {
+                        editor_action = Some(("split", 0));
+                    }
+                    if ui.button("Close All Editors").clicked() {
+                        editor_action = Some(("close-all", 0));
+                    }
+                    if ui.button("Reveal in Explorer").clicked() {
+                        editor_action = Some(("reveal", 0));
+                    }
+                });
+                if let Some((kind, index)) = editor_action {
+                    match kind {
+                        "select" => {
+                            self.active = index;
+                            self.show_welcome = false;
+                            self.show_diff = false;
+                            self.tabs.set_active(index);
+                            self.needs_job = true;
+                        }
+                        "split" => {
+                            self.split = !self.split;
+                            self.status = if self.split {
+                                "Split editor on".into()
+                            } else {
+                                "Split editor off".into()
+                            };
+                        }
+                        "close-all" => self.run_command("workbench.action.closeAllEditors"),
+                        _ => self.show_activity(Activity::Explorer),
+                    }
                 }
                 ui.painter().hline(
                     rect.x_range(),
@@ -2659,11 +3700,25 @@ impl EditorApp {
                     }
                     response
                 };
-                right_item(ui, "", Some(icons::Icon::Bell), "bell");
-                right_item(ui, "", Some(icons::Icon::Feedback), "feedback");
+                if right_item(ui, "", Some(icons::Icon::Bell), "bell").clicked() {
+                    self.bell_open = !self.bell_open;
+                }
+                if right_item(ui, "", Some(icons::Icon::Feedback), "feedback").clicked() {
+                    self.dialog = Some(Dialog::Feedback);
+                }
                 let (language, dirty) = self
                     .active_doc()
-                    .map(|doc| (doc.language.clone(), doc.dirty))
+                    .map(|doc| {
+                        let name = ascode_syntax::LanguageId::from_name(&doc.language)
+                            .map(|id| id.display().to_string())
+                            .unwrap_or_else(|| doc.language.clone());
+                        let name = if doc.language_explicit {
+                            name
+                        } else {
+                            format!("{name} (auto)")
+                        };
+                        (name, doc.dirty)
+                    })
                     .unwrap_or_else(|| ("Plain Text".into(), false));
                 if right_item(ui, &language, None, "language").clicked() {
                     self.open_palette(PaletteMode::Language);
@@ -2724,230 +3779,255 @@ impl EditorApp {
             return;
         }
         let colors = self.colors;
-        egui::TopBottomPanel::bottom("panel")
-            .resizable(true)
-            .default_height(200.0)
-            .frame(egui::Frame::NONE.fill(colors.panel))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    for (tab, label) in [
-                        (PanelTab::Problems, "PROBLEMS"),
-                        (PanelTab::Output, "OUTPUT"),
-                        (PanelTab::Terminal, "TERMINAL"),
-                    ] {
-                        let selected = self.panel_tab == tab;
-                        let response = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(label).size(11.0).color(if selected {
-                                    colors.text
-                                } else {
-                                    colors.muted
-                                }),
-                            )
-                            .sense(egui::Sense::click()),
+        let panel =
+            egui::TopBottomPanel::bottom("panel").frame(egui::Frame::NONE.fill(colors.panel));
+        let panel = if self.panel_maximized {
+            panel
+                .exact_height(ctx.content_rect().height() * 0.7)
+                .resizable(false)
+        } else {
+            panel.resizable(true).default_height(200.0)
+        };
+        panel.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                for (tab, label) in [
+                    (PanelTab::Problems, "PROBLEMS"),
+                    (PanelTab::Output, "OUTPUT"),
+                    (PanelTab::Terminal, "TERMINAL"),
+                ] {
+                    let selected = self.panel_tab == tab;
+                    let response = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(label).size(11.0).color(if selected {
+                                colors.text
+                            } else {
+                                colors.muted
+                            }),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if selected {
+                        ui.painter().hline(
+                            response.rect.x_range(),
+                            response.rect.bottom() + 2.0,
+                            egui::Stroke::new(1.0_f32, colors.accent),
                         );
-                        if selected {
-                            ui.painter().hline(
-                                response.rect.x_range(),
-                                response.rect.bottom() + 2.0,
-                                egui::Stroke::new(1.0_f32, colors.accent),
-                            );
-                        }
-                        if response.clicked() {
-                            self.panel_tab = tab;
-                            if tab == PanelTab::Terminal {
-                                self.ensure_terminal();
-                            }
+                    }
+                    if response.clicked() {
+                        self.panel_tab = tab;
+                        if tab == PanelTab::Terminal {
+                            self.ensure_terminal();
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(6.0);
-                        if chrome::icon_button(
-                            ui,
-                            icons::Icon::Close,
-                            20.0,
-                            colors.muted,
-                            colors.hover,
-                        )
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    if chrome::icon_button(ui, icons::Icon::Close, 20.0, colors.muted, colors.hover)
                         .clicked()
-                        {
-                            self.panel = false;
-                        }
-                        if chrome::icon_button(
-                            ui,
-                            icons::Icon::Ellipsis,
-                            20.0,
-                            colors.muted,
-                            colors.hover,
-                        )
-                        .clicked()
-                        {
-                            self.status = "Panel actions are not implemented yet".into();
+                    {
+                        self.panel = false;
+                    }
+                    let response = chrome::icon_button(
+                        ui,
+                        icons::Icon::Ellipsis,
+                        20.0,
+                        colors.muted,
+                        colors.hover,
+                    );
+                    let mut panel_action = None;
+                    egui::Popup::menu(&response).show(|ui| {
+                        ui.set_min_width(200.0);
+                        for (label, id) in [
+                            ("Clear Output", "clear-output"),
+                            ("Clear Problems", "clear-problems"),
+                            ("Toggle Word Wrap", "wrap"),
+                            ("Maximize Panel", "maximize"),
+                            ("Close Panel", "close"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                panel_action = Some(id);
+                            }
                         }
                     });
-                });
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    ui.cursor().top(),
-                    egui::Stroke::new(1.0_f32, colors.border),
-                );
-                ui.add_space(4.0);
-                match self.panel_tab {
-                    PanelTab::Problems => {
-                        let problems = self.problems.clone();
-                        if problems.is_empty() {
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "No problems have been detected in the workspace.",
-                                    )
-                                    .size(12.0)
-                                    .color(colors.muted),
-                                );
-                            });
-                        } else {
-                            let mut jump = None;
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for problem in &problems {
-                                        let colour = match problem.severity {
-                                            editing::Severity::Error => {
-                                                egui::Color32::from_rgb(0xF1, 0x4C, 0x4C)
-                                            }
-                                            editing::Severity::Info => {
-                                                egui::Color32::from_rgb(0x37, 0x94, 0xFF)
-                                            }
-                                            editing::Severity::Warning => {
-                                                egui::Color32::from_rgb(0xCC, 0xA7, 0x00)
-                                            }
-                                        };
-                                        let row = ui.horizontal(|ui| {
-                                            ui.add_space(10.0);
-                                            let (dot, _) = ui.allocate_exact_size(
-                                                egui::vec2(8.0, 8.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(dot.center(), 4.0, colour);
-                                            ui.label(
-                                                egui::RichText::new(&problem.message)
-                                                    .size(12.0)
-                                                    .color(colors.text),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "[Ln {}, Col {}]",
-                                                    problem.line + 1,
-                                                    problem.character + 1
-                                                ))
-                                                .size(11.0)
-                                                .color(colors.muted),
-                                            );
-                                        });
-                                        let response = ui.interact(
-                                            row.response.rect,
-                                            egui::Id::new((
-                                                "problem",
-                                                problem.line,
-                                                problem.character,
-                                                problem.message.as_str(),
-                                            )),
-                                            egui::Sense::click(),
-                                        );
-                                        if response.hovered() {
-                                            ui.painter().rect_filled(
-                                                row.response.rect,
-                                                2.0,
-                                                colors.hover,
-                                            );
-                                        }
-                                        if response.clicked() {
-                                            jump = Some(problem.clone());
-                                        }
-                                    }
-                                });
-                            if let Some(problem) = jump {
-                                self.goto_line(problem.line + 1);
-                                self.notify(format!(
-                                    "{}: {}",
-                                    problem.severity.label(),
-                                    problem.message
-                                ));
+                    if let Some(action) = panel_action {
+                        match action {
+                            "clear-output" => {
+                                self.output.clear();
+                                self.notify("Output cleared");
                             }
+                            "clear-problems" => {
+                                self.problems.clear();
+                                self.notify("Problems cleared");
+                            }
+                            "wrap" => self.word_wrap = !self.word_wrap,
+                            "maximize" => {
+                                self.panel_maximized = !self.panel_maximized;
+                            }
+                            _ => self.panel = false,
                         }
                     }
-                    PanelTab::Output => {
+                });
+            });
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                ui.cursor().top(),
+                egui::Stroke::new(1.0_f32, colors.border),
+            );
+            ui.add_space(4.0);
+            match self.panel_tab {
+                PanelTab::Problems => {
+                    let problems = self.problems.clone();
+                    if problems.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "No problems have been detected in the workspace.",
+                                )
+                                .size(12.0)
+                                .color(colors.muted),
+                            );
+                        });
+                    } else {
+                        let mut jump = None;
                         egui::ScrollArea::vertical()
-                            .stick_to_bottom(true)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for line in &self.output {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(line)
-                                                .monospace()
+                                for problem in &problems {
+                                    let colour = match problem.severity {
+                                        editing::Severity::Error => {
+                                            egui::Color32::from_rgb(0xF1, 0x4C, 0x4C)
+                                        }
+                                        editing::Severity::Info => {
+                                            egui::Color32::from_rgb(0x37, 0x94, 0xFF)
+                                        }
+                                        editing::Severity::Warning => {
+                                            egui::Color32::from_rgb(0xCC, 0xA7, 0x00)
+                                        }
+                                    };
+                                    let row = ui.horizontal(|ui| {
+                                        ui.add_space(10.0);
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot.center(), 4.0, colour);
+                                        ui.label(
+                                            egui::RichText::new(&problem.message)
                                                 .size(12.0)
                                                 .color(colors.text),
-                                        )
-                                        .selectable(true),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "[Ln {}, Col {}]",
+                                                problem.line + 1,
+                                                problem.character + 1
+                                            ))
+                                            .size(11.0)
+                                            .color(colors.muted),
+                                        );
+                                    });
+                                    let response = ui.interact(
+                                        row.response.rect,
+                                        egui::Id::new((
+                                            "problem",
+                                            problem.line,
+                                            problem.character,
+                                            problem.message.as_str(),
+                                        )),
+                                        egui::Sense::click(),
                                     );
+                                    if response.hovered() {
+                                        ui.painter().rect_filled(
+                                            row.response.rect,
+                                            2.0,
+                                            colors.hover,
+                                        );
+                                    }
+                                    if response.clicked() {
+                                        jump = Some(problem.clone());
+                                    }
                                 }
                             });
+                        if let Some(problem) = jump {
+                            self.goto_line(problem.line + 1);
+                            self.notify(format!(
+                                "{}: {}",
+                                problem.severity.label(),
+                                problem.message
+                            ));
+                        }
                     }
-                    PanelTab::Terminal => {
-                        self.poll_terminal();
-                        egui::ScrollArea::vertical()
-                            .stick_to_bottom(true)
-                            .max_height(130.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                }
+                PanelTab::Output => {
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &self.output {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&self.terminal_output)
+                                        egui::RichText::new(line)
                                             .monospace()
-                                            .size(12.0),
+                                            .size(12.0)
+                                            .color(colors.text),
                                     )
                                     .selectable(true),
                                 );
-                            });
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(egui::RichText::new("$").size(12.0).color(colors.muted));
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut self.terminal_input)
-                                    .hint_text("shell command")
-                                    .font(egui::FontId::monospace(12.0))
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if response.has_focus() {
-                                let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                                let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-                                if up {
-                                    self.recall_history(-1);
-                                } else if down {
-                                    self.recall_history(1);
-                                }
-                            }
-                            if response.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                let line = std::mem::take(&mut self.terminal_input);
-                                if !line.trim().is_empty() {
-                                    self.history.push(line.clone());
-                                    self.history_cursor = None;
-                                }
-                                if let Some(session) = self.terminal.as_mut() {
-                                    let _ = session.send_line(&line);
-                                }
-                                response.request_focus();
                             }
                         });
-                    }
                 }
-            });
+                PanelTab::Terminal => {
+                    self.poll_terminal();
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .max_height(130.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.terminal_output)
+                                        .monospace()
+                                        .size(12.0),
+                                )
+                                .selectable(true),
+                            );
+                        });
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("$").size(12.0).color(colors.muted));
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.terminal_input)
+                                .hint_text("shell command")
+                                .font(egui::FontId::monospace(12.0))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if response.has_focus() {
+                            let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                            let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                            if up {
+                                self.recall_history(-1);
+                            } else if down {
+                                self.recall_history(1);
+                            }
+                        }
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let line = std::mem::take(&mut self.terminal_input);
+                            if !line.trim().is_empty() {
+                                self.history.push(line.clone());
+                                self.history_cursor = None;
+                            }
+                            if let Some(session) = self.terminal.as_mut() {
+                                let _ = session.send_line(&line);
+                            }
+                            response.request_focus();
+                        }
+                    });
+                }
+            }
+        });
     }
 
     fn editor(&mut self, ctx: &egui::Context) {
@@ -2964,6 +4044,47 @@ impl EditorApp {
                 }
                 if self.show_welcome {
                     self.welcome(ui);
+                    return;
+                }
+                if let Some(mut state) = self.settings_tab.take() {
+                    let action =
+                        settings_view::view(ui, &mut state, &self.settings, &self.keymap, &colors);
+                    match action {
+                        settings_view::Action::None => self.settings_tab = Some(state),
+                        settings_view::Action::Close => {
+                            self.settings_tab = None;
+                            self.status = "Settings closed".into();
+                        }
+                        settings_view::Action::Applied(next) => {
+                            self.apply_settings(next);
+                            state.reset_to(&self.settings);
+                            self.settings_tab = Some(state);
+                        }
+                    }
+                    return;
+                }
+                if let Some(page) = self.walkthrough.take() {
+                    let action = walkthrough::view(
+                        ui,
+                        &page,
+                        &mut self.walkthrough_progress,
+                        &self.facts,
+                        &colors,
+                    );
+                    match action {
+                        walkthrough::Action::Run(id) => {
+                            self.walkthrough = Some(page);
+                            self.run_command(id);
+                        }
+                        walkthrough::Action::Close => {
+                            self.persist_walkthrough_progress();
+                            self.open_welcome();
+                        }
+                        walkthrough::Action::None => {
+                            self.persist_walkthrough_progress();
+                            self.walkthrough = Some(page);
+                        }
+                    }
                     return;
                 }
                 if self.open.is_empty() {
@@ -3162,6 +4283,9 @@ impl EditorApp {
             self.text_changed = true;
             self.lsp_dirty = true;
             self.lsp_change_at = Some(std::time::Instant::now());
+            if !doc.language_explicit {
+                self.detect_pending = true;
+            }
         }
         // `cursor_range` is `None` whenever the editor does not hold focus (the
         // palette, for one). Keeping the last known caret there is what lets
@@ -3676,6 +4800,10 @@ impl EditorApp {
     fn notify(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.status = text.clone();
+        self.notifications.push(text.clone());
+        if self.notifications.len() > 100 {
+            self.notifications.remove(0);
+        }
         self.output.push(text.clone());
         if self.output.len() > 500 {
             self.output.remove(0);
@@ -3776,7 +4904,6 @@ impl EditorApp {
                     self.lsp.open(&language, &path, &text);
                 }
                 self.problems_key = (0, 0, 0);
-                self.refresh_problems();
             }
             lsp::Response::Failed { language, message } => {
                 self.notify(format!(
@@ -4428,6 +5555,9 @@ impl EditorApp {
         if let Some(path) = self.pending_recent.take() {
             self.open_path(&path);
         }
+        if let Some(path) = self.pending_folder.take() {
+            self.open_folder(&path);
+        }
         if let Some(action) = action {
             self.menu_action(action);
         }
@@ -4439,9 +5569,13 @@ impl EditorApp {
         for (label, id) in [
             ("New File...", "file.new"),
             ("Open File...", "workbench.action.files.openFile"),
-            ("Open Folder...", "file.openFolder"),
+            ("Open Folder...", "workbench.action.files.openFolder"),
+            ("Open Workspace...", "workbench.action.files.openWorkspace"),
+            (
+                "Add Folder to Workspace...",
+                "workbench.action.files.addFolder",
+            ),
             ("Clone Git Repository...", "git.clone"),
-            ("Connect to...", "remote.connect"),
         ] {
             if start_link(ui, label, colors) {
                 *action = Some(id);
@@ -4498,19 +5632,34 @@ impl EditorApp {
         );
         ui.add_space(20.0);
         section(ui, "Walkthroughs", colors);
-        for (title, subtitle) in [
-            (
-                "Get Started with AsCode",
-                "Your first ten minutes in the workbench",
-            ),
-            ("Learn the Fundamentals", "Editing, search and the terminal"),
-            (
-                "Boost your Productivity",
-                "Keybindings and the command palette",
-            ),
-        ] {
-            if walkthrough(ui, colors, title, subtitle) {
-                *action = Some("help.readme");
+        let mut pick = None;
+        for page in walkthrough::catalog() {
+            let done = self.walkthrough_progress.done_count(&page);
+            let subtitle = format!("{}/{} · {}", done, page.steps.len(), page.subtitle);
+            if walkthrough(ui, colors, page.title, &subtitle) {
+                pick = Some(page.id);
+            }
+        }
+        if let Some(id) = pick {
+            self.open_walkthrough(id);
+        }
+        ui.add_space(20.0);
+        section(ui, "Projects", colors);
+        let recent: Vec<PathBuf> = self.recent_projects.list().into_iter().take(5).collect();
+        if recent.is_empty() {
+            ui.label(
+                egui::RichText::new("Folders you open appear here.")
+                    .size(12.0)
+                    .color(colors.muted),
+            );
+        }
+        for path in recent {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            if start_link(ui, &format!("{name}  {}", path.display()), colors) {
+                self.pending_folder = Some(path);
             }
         }
     }
@@ -4521,6 +5670,8 @@ impl EditorApp {
         };
         let mut close = false;
         let mut open_file = None;
+        let mut picked_dir = None;
+        let colors = self.colors;
         egui::Window::new("Files")
             .collapsible(false)
             .resizable(true)
@@ -4565,6 +5716,20 @@ impl EditorApp {
                             }
                         }
                     });
+                if browser.purpose != BrowserPurpose::OpenFile {
+                    ui.separator();
+                    let label = match browser.purpose {
+                        BrowserPurpose::AddFolder => "Add this folder to the workspace",
+                        _ => "Open this folder",
+                    };
+                    let button =
+                        egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                            .fill(colors.accent);
+                    if ui.add_sized([ui.available_width(), 34.0], button).clicked() {
+                        picked_dir = Some((browser.dir.clone(), browser.purpose));
+                        close = true;
+                    }
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 240.0).max(120.0);
@@ -4609,8 +5774,35 @@ impl EditorApp {
             self.refresh_tree();
             close = true;
         }
+        if let Some((dir, purpose)) = picked_dir {
+            match purpose {
+                BrowserPurpose::AddFolder => self.add_folder(&dir),
+                _ => self.open_folder(&dir),
+            }
+        }
         if !close {
             self.browser = Some(browser);
+        }
+    }
+
+    /// Add a folder to the open workspace instead of replacing it.
+    fn add_folder(&mut self, path: &Path) {
+        if self.folders.iter().any(|folder| folder.path == path) {
+            self.notify(format!("{} is already in the workspace", path.display()));
+            return;
+        }
+        self.folders.push(ascode_workspace::Folder::new(path));
+        self.refresh_tree();
+        self.project_view.refresh(&self.folders);
+        self.notify(format!("Added {} to the workspace", path.display()));
+    }
+
+    fn save_workspace(&mut self) {
+        let target = self.root.join(ascode_workspace::projects::WORKSPACE_FILE);
+        let workspace = ascode_workspace::WorkspaceFile::new(self.folders.clone());
+        match workspace.save(&target) {
+            Ok(()) => self.notify(format!("Saved {}", target.display())),
+            Err(error) => self.notify(format!("Could not save workspace: {error}")),
         }
     }
 
@@ -4628,6 +5820,7 @@ impl EditorApp {
             PaletteMode::References => "References",
             PaletteMode::CodeActions => "Code Actions",
             PaletteMode::Rename => "Rename Symbol",
+            PaletteMode::Themes => "Color Theme",
         })
         .collapsible(false)
         .resizable(true)
@@ -4765,22 +5958,92 @@ impl EditorApp {
                 }
             }
             PaletteMode::Rename => self.perform_rename(query),
+            PaletteMode::Themes => self.pick_theme(id),
         }
     }
 
-    /// Re-highlight the active document as another language.
-    fn set_language(&mut self, id: &str) {
+    /// Apply a theme picked from the palette, live and persisted.
+    fn pick_theme(&mut self, name: &str) {
+        if !Theme::all().iter().any(|theme| theme.name == name) {
+            return;
+        }
+        let mut next = self.settings.clone();
+        next.set(
+            "workbench.colorTheme",
+            serde_json::Value::String(name.to_string()),
+        );
+        self.apply_settings(next);
+        self.facts.theme_changed = true;
+        self.notify(format!("Theme: {name}"));
+    }
+
+    fn open_theme_palette(&mut self) {
+        self.open_palette(PaletteMode::Themes);
+    }
+
+    /// Re-run content detection on files whose name says nothing, so pasting a
+    /// JSON blob into `notes` highlights it as JSON.
+    fn auto_detect_language(&mut self) {
+        let Some(doc) = self.open.get(self.active) else {
+            return;
+        };
+        if doc.language_explicit {
+            return;
+        }
+        if ascode_syntax::language_id_for_path(&doc.path.to_string_lossy())
+            != ascode_syntax::LanguageId::PlainText
+        {
+            return;
+        }
+        let detection = ascode_syntax::detect_content(&doc.text);
+        if detection.id == ascode_syntax::LanguageId::PlainText
+            || detection.id.as_str() == doc.language
+        {
+            return;
+        }
+        let before = doc.language.clone();
+        let label = detection.id.display().to_string();
+        let explain = detection.explain();
         let Some(doc) = self.open.get_mut(self.active) else {
             return;
         };
-        if let Some(language) = ascode_syntax::language_for_id_str(id) {
+        doc.apply_language(detection.id);
+        self.needs_job = true;
+        if detection.is_confident() && before == "plaintext" {
+            self.notify(format!("Detected {label} {explain}"));
+        }
+    }
+
+    /// Re-highlight the active document as another language, or hand it back
+    /// to the detector.
+    fn set_language(&mut self, id: &str) {
+        let text = self
+            .active_doc()
+            .map(|doc| doc.text.clone())
+            .unwrap_or_default();
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        if id == "__auto" {
+            doc.language_explicit = false;
+        } else if let Some(language) = ascode_syntax::language_for_id_str(id) {
+            doc.language_explicit = true;
             doc.highlighter = Highlighter::new(language);
             doc.language = id.to_string();
-            doc.rehighlight();
-            self.needs_job = true;
-            let label = doc.language.clone();
-            self.notify(format!("Language mode: {label}"));
+        } else {
+            return;
         }
+        if !doc.language_explicit {
+            let detection = ascode_syntax::detect_content(&text);
+            doc.apply_language(detection.id);
+        }
+        doc.rehighlight();
+        self.needs_job = true;
+        let label = ascode_syntax::LanguageId::from_name(&doc.language)
+            .map(|id| id.display().to_string())
+            .unwrap_or_else(|| doc.language.clone());
+        let suffix = if doc.language_explicit { "" } else { " (auto)" };
+        self.notify(format!("Language mode: {label}{suffix}"));
     }
 
     /// Flip the document between LF and CRLF, like clicking the status bar.
@@ -4968,18 +6231,6 @@ fn walkthrough(ui: &mut egui::Ui, colors: chrome::Colors, title: &str, subtitle:
     response.clicked()
 }
 
-fn empty_view(ui: &mut egui::Ui, colors: chrome::Colors, title: &str, body: &str) {
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        ui.vertical(|ui| {
-            ui.label(egui::RichText::new(title).size(12.0).color(colors.text));
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(body).size(11.0).color(colors.muted));
-        });
-    });
-}
-
 /// Persist the settings file next to the user's other AsCode state.
 fn save_settings(settings: &Settings) {
     let paths = ascode_platform::PlatformPaths::resolve();
@@ -5016,6 +6267,7 @@ impl eframe::App for EditorApp {
         if cfg!(target_os = "android") {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
+        self.pump_background(ctx);
         self.handle_shortcuts(ctx);
         self.pump_language_servers(ctx);
         self.editor_keys(ctx);
@@ -5033,7 +6285,20 @@ impl eframe::App for EditorApp {
         self.browser_window(ctx);
         self.refresh_completion(ctx);
         self.toast_window(ctx);
+        self.wizard_window(ctx);
+        self.accounts_window(ctx);
+        self.dialogs(ctx);
+        self.notifications_window(ctx);
+        if let Some(splash) = self.splash.as_mut() {
+            if splash.show(ctx) {
+                self.splash = None;
+            }
+        }
         self.refresh_problems();
+        if self.detect_pending {
+            self.detect_pending = false;
+            self.auto_detect_language();
+        }
         if self.panel_tab == PanelTab::Terminal && self.panel {
             self.poll_terminal();
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -5448,6 +6713,32 @@ fn file_icon(name: &str) -> &'static str {
     }
 }
 
+/// `YYYY-MM-DD HH:MM` without pulling in a date library.
+fn chrono_like_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let days = seconds / 86_400;
+    let time = seconds % 86_400;
+    // Civil-from-days, as in the Hinnant algorithm.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        time / 3600,
+        (time % 3600) / 60
+    )
+}
+
 fn load_settings() -> Settings {
     let paths = ascode_platform::PlatformPaths::resolve();
     let defaults = Settings::defaults();
@@ -5468,6 +6759,17 @@ pub fn editor_rect(window: egui::Rect, metrics: Metrics, sidebar: bool, panel: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_has_the_expected_shape() {
+        let stamp = chrono_like_now();
+        assert_eq!(stamp.len(), 16, "{stamp}");
+        let (date, time) = stamp.split_once(' ').expect("date and time");
+        let year: i32 = date[0..4].parse().expect("year");
+        assert!(year >= 2024, "{stamp}");
+        assert_eq!(date.matches('-').count(), 2);
+        assert_eq!(time.matches(':').count(), 1);
+    }
 
     #[test]
     fn editor_rect_matches_layout_model() {

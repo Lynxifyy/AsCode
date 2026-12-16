@@ -29,6 +29,8 @@ pub enum Action {
     },
     ShowCommit(String),
     OpenFile(String),
+    Push,
+    Pull,
     Refresh,
 }
 
@@ -57,6 +59,8 @@ pub struct ScmState {
     pub error: Option<String>,
     pub new_branch: Option<String>,
     pub confirm_discard: Option<PendingDiscard>,
+    /// True once a GitHub account is connected, which enables push and pull.
+    pub signed_in: bool,
     last_refresh: Option<std::time::Instant>,
 }
 
@@ -74,6 +78,7 @@ impl ScmState {
             error: None,
             new_branch: None,
             confirm_discard: None,
+            signed_in: false,
             last_refresh: None,
         };
         state.refresh();
@@ -350,6 +355,29 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
                 .clicked()
             {
                 action = Some(Action::Stash);
+            }
+            let signed_in = state.signed_in;
+            if ui
+                .add_enabled(signed_in, egui::Button::new("⬆ Push").small())
+                .on_hover_text(if signed_in {
+                    "Push the current branch with your GitHub token"
+                } else {
+                    "Sign in to GitHub from the Accounts menu to push"
+                })
+                .clicked()
+            {
+                action = Some(Action::Push);
+            }
+            if ui
+                .add_enabled(signed_in, egui::Button::new("⬇ Pull").small())
+                .on_hover_text(if signed_in {
+                    "Fast-forward from the upstream"
+                } else {
+                    "Sign in to GitHub from the Accounts menu to pull"
+                })
+                .clicked()
+            {
+                action = Some(Action::Pull);
             }
         });
     });

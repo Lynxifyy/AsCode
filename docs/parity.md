@@ -15,7 +15,7 @@ from `cargo xtask parity`.
 | Multi-cursor, add cursor above/below, select next occurrence | done | `ascode-text`, `ascode-gui` |
 | Line move / duplicate / delete / indent / toggle comment | done | `ascode-text::ops` |
 | Syntax highlighting, 10 languages, 2 themes | done | `ascode-syntax` |
-| Find in file, replace | planned | — |
+| Find in file, replace | done | `ascode-text`, `ascode-gui` |
 | Folding, bracket pairs, snippets, inline diff | planned | — |
 | Minimap, decorations, hit-testing | partial (models) | `ascode-ui` |
 
@@ -29,16 +29,25 @@ from `cargo xtask parity`.
 | Keybindings, chords, when-clauses | done | `ascode-keymap` |
 | Status bar, panel, terminal panel | done | `ascode-gui` |
 | Settings (JSONC, layered) | done | `ascode-config` |
+| Settings editor, keyboard shortcuts, colour theme picker | done | `ascode-gui` |
+| Multi-root workspaces (`.code-workspace`, add folder, save) | done | `ascode-workspace`, `ascode-gui` |
+| Projects view (language mix, git branch, recent folders) | done | `ascode-workspace`, `ascode-gui` |
+| Testing view (Cargo/Go/npm/pytest discovery, run, filter) | done | `ascode-testing`, `ascode-gui` |
+| Run and Debug view (Cargo/npm/Go/Python detection, output) | partial (no debug adapter) | `ascode-gui` |
+| Extensions view (language server inventory + override) | done | `ascode-gui` |
+| Welcome page, walkthroughs, accounts, notifications | done | `ascode-gui` |
+| GitHub sign-in (device flow, PAT) + push/pull | done | `ascode-auth`, `ascode-scm` |
 | Search across files (literal + regex subset) | done | `ascode-workspace` |
 | Git status decorations | partial (parser + CLI) | `ascode-workspace` |
-| SCM view, debug UI, notebooks, testing UI, chat | planned | — |
+| SCM view | done | `ascode-gui` |
+| Debug adapter protocol, notebooks, chat | planned | — |
 
 ## Platform services
 
 | Feature | Status | Crate |
 |---|---|---|
 | LSP client (lifecycle, diagnostics, completion/hover/rename) | done | `ascode-lsp` |
-| Language server process transport | partial (needs per-language wiring) | `ascode-lsp` |
+| Language server process transport | done (rust-analyzer, pylsp, tsserver, gopls, clangd; command overridable) | `ascode-lsp`, `ascode-gui` |
 | Extension manifests + activation events | done | `ascode-ext` |
 | Extension host process + API bridge | planned | `ascode-ext` |
 | PTY terminal | done | `ascode-terminal` |

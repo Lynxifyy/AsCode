@@ -359,6 +359,63 @@ impl Repo {
         Some((ahead, behind))
     }
 
+    /// The URL of `origin`, if the repository has one.
+    pub fn remote_url(&self) -> Option<String> {
+        self.git(&["remote", "get-url", "origin"])
+            .ok()
+            .map(|out| out.trim().to_string())
+            .filter(|url| !url.is_empty())
+    }
+
+    /// Push the current branch. When `url` is given it is used for this one
+    /// command only, so a token never lands in `.git/config`.
+    pub fn push(&self, url: Option<&str>) -> Result<String, GitError> {
+        let branch = self.current_branch()?;
+        let mut args = vec!["push".to_string(), "--set-upstream".to_string()];
+        match url {
+            Some(url) => {
+                args.push(url.to_string());
+                args.push(branch.clone());
+            }
+            None => args.push("HEAD".to_string()),
+        }
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.git(&borrowed)?;
+        Ok(format!("Pushed {branch}"))
+    }
+
+    /// Fast-forward the current branch from its upstream.
+    pub fn pull(&self) -> Result<String, GitError> {
+        let branch = self.current_branch()?;
+        self.git(&["pull", "--ff-only"])?;
+        Ok(format!("Pulled {branch}"))
+    }
+
+    /// `git clone <url>` into `into`, returning the new directory.
+    pub fn clone(url: &str, into: &Path) -> Result<PathBuf, GitError> {
+        let name = url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("repository")
+            .trim_end_matches(".git")
+            .to_string();
+        let target = into.join(&name);
+        let output = Command::new("git")
+            .args(["clone", "--progress", url, &target.to_string_lossy()])
+            .current_dir(into)
+            .output()
+            .map_err(GitError::Io)?;
+        if !output.status.success() {
+            return Err(GitError::Failed {
+                command: format!("git clone {url}"),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(target)
+    }
+
     /// The files a commit touched, for the timeline list.
     pub fn commit_files(&self, rev: &str) -> Result<Vec<String>, GitError> {
         let out = self.git(&["show", "--name-only", "--format=", rev])?;

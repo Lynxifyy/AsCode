@@ -8,6 +8,8 @@ members = [
     "crates/ascode-commands",
     "crates/ascode-lsp",
     "crates/ascode-scm",
+    "crates/ascode-testing",
+    "crates/ascode-auth",
     "crates/ascode-workspace",
     "crates/ascode-terminal",
     "crates/ascode-ext",
