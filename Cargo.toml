@@ -7,6 +7,7 @@ members = [
     "crates/ascode-keymap",
     "crates/ascode-commands",
     "crates/ascode-lsp",
+    "crates/ascode-scm",
     "crates/ascode-workspace",
     "crates/ascode-terminal",
     "crates/ascode-ext",

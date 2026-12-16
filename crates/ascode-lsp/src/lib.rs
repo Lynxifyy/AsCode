@@ -8,6 +8,15 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 
 use serde_json::{json, Value};
 
+mod types;
+
+pub use types::{
+    parse_code_actions, parse_completion, parse_hover, parse_locations, parse_signature_help,
+    parse_symbols, parse_text_edits, parse_workspace_edit, CodeAction, CompletionItem,
+    DocumentSymbol, Hover, Location, ParameterInfo, Position, Range, Signature, SignatureHelp,
+    TextEdit, WorkspaceEdit,
+};
+
 #[derive(Debug)]
 pub enum LspError {
     Io(std::io::Error),
@@ -100,6 +109,16 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 pub trait Transport {
     fn send(&mut self, bytes: &[u8]) -> Result<(), LspError>;
     fn receive(&mut self) -> Result<Vec<Value>, LspError>;
+
+    /// Wait at most `timeout` for one message. Transports that can block
+    /// indefinitely should override this.
+    fn receive_timeout(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<Value>, LspError> {
+        let mut messages = self.receive()?;
+        Ok(messages.pop())
+    }
 }
 
 /// A language server running as a child process, speaking LSP over stdio.
@@ -115,7 +134,7 @@ impl ProcessTransport {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
         let stdin = child.stdin.take().ok_or(LspError::ServerExited)?;
         let stdout = BufReader::new(child.stdout.take().ok_or(LspError::ServerExited)?);
@@ -159,6 +178,131 @@ impl Transport for ProcessTransport {
 }
 
 impl Drop for ProcessTransport {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A language server whose stdout is drained by a background thread.
+///
+/// The workbench cannot block its UI thread on a pipe read, so the reader
+/// thread owns stdout and forwards decoded messages; the UI thread polls the
+/// queue and feeds messages to [`Client::handle`].
+pub struct ProcessServer {
+    child: Child,
+    stdin: ChildStdin,
+    incoming: std::sync::mpsc::Receiver<Value>,
+    errors: std::sync::mpsc::Receiver<String>,
+}
+
+impl ProcessServer {
+    pub fn spawn(command: &str, args: &[&str]) -> Result<Self, LspError> {
+        let mut child = Command::new(command)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or(LspError::ServerExited)?;
+        let stdout = child.stdout.take().ok_or(LspError::ServerExited)?;
+        let (error_sender, errors) = std::sync::mpsc::channel();
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if error_sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let (sender, incoming) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut header = String::new();
+                let mut length = None;
+                loop {
+                    header.clear();
+                    match reader.read_line(&mut header) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    let line = header.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length:") {
+                        length = value.trim().parse::<usize>().ok();
+                    }
+                }
+                let Some(length) = length else { return };
+                let mut body = vec![0u8; length];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                match serde_json::from_slice::<Value>(&body) {
+                    Ok(message) => {
+                        if sender.send(message).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        Ok(ProcessServer {
+            child,
+            stdin,
+            incoming,
+            errors,
+        })
+    }
+
+    /// Block for at most `timeout` waiting for one message.
+    pub fn next_message(&self, timeout: std::time::Duration) -> Option<Value> {
+        self.incoming.recv_timeout(timeout).ok()
+    }
+
+    pub fn try_message(&self) -> Option<Value> {
+        self.incoming.try_recv().ok()
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// One line the server wrote to stderr, if any is waiting.
+    pub fn stderr_line(&self) -> Option<String> {
+        self.errors.try_recv().ok()
+    }
+}
+
+impl Transport for ProcessServer {
+    fn send(&mut self, bytes: &[u8]) -> Result<(), LspError> {
+        self.stdin.write_all(bytes)?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Vec<Value>, LspError> {
+        self.incoming
+            .recv()
+            .map(|message| vec![message])
+            .map_err(|_| LspError::ServerExited)
+    }
+
+    fn receive_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<Value>, LspError> {
+        match self.incoming.recv_timeout(timeout) {
+            Ok(message) => Ok(Some(message)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(LspError::ServerExited),
+        }
+    }
+}
+
+impl Drop for ProcessServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -214,6 +358,8 @@ pub struct Client<T: Transport> {
     versions: BTreeMap<String, i32>,
     diagnostics: BTreeMap<String, Vec<Diagnostic>>,
     capabilities: Value,
+    /// Request id -> method, so a response can be routed to a typed parser.
+    pending: BTreeMap<i64, String>,
 }
 
 impl<T: Transport> Client<T> {
@@ -225,11 +371,17 @@ impl<T: Transport> Client<T> {
             versions: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
             capabilities: Value::Null,
+            pending: BTreeMap::new(),
         }
     }
 
     pub fn state(&self) -> &ServerState {
         &self.state
+    }
+
+    /// The transport, for server-specific probes such as liveness checks.
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 
     pub fn server_capabilities(&self) -> &Value {
@@ -252,6 +404,7 @@ impl<T: Transport> Client<T> {
         self.next_id += 1;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         self.transport.send(&encode_message(&message)?)?;
+        self.pending.insert(id, method.to_string());
         Ok(id)
     }
 
@@ -272,6 +425,36 @@ impl<T: Transport> Client<T> {
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "definition": { "linkSupport": true },
                     "rename": { "prepareSupport": true },
+                    // rust-analyzer answers `null` to every codeAction request
+                    // unless the client advertises literal support.
+                    "codeAction": {
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "",
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports",
+                                    "source.fixAll"
+                                ]
+                            }
+                        },
+                        "isPreferredSupport": true,
+                        "disabledSupport": true,
+                        "dataSupport": true
+                    },
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    "formatting": { "dynamicRegistration": false },
+                    "references": { "dynamicRegistration": false },
+                    "signatureHelp": {
+                        "signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"]
+                        }
+                    },
                     "publishDiagnostics": { "relatedInformation": true }
                 },
                 "workspace": { "workspaceFolders": true, "applyEdit": true }
@@ -376,6 +559,99 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    pub fn references(
+        &mut self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        include_declaration: bool,
+    ) -> Result<i64, LspError> {
+        self.send_request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": include_declaration }
+            }),
+        )
+    }
+
+    pub fn document_symbols(&mut self, uri: &str) -> Result<i64, LspError> {
+        self.send_request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+    }
+
+    pub fn formatting(
+        &mut self,
+        uri: &str,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Result<i64, LspError> {
+        self.send_request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
+            }),
+        )
+    }
+
+    pub fn signature_help(
+        &mut self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<i64, LspError> {
+        self.send_request(
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }),
+        )
+    }
+
+    pub fn code_action(
+        &mut self,
+        uri: &str,
+        range: Range,
+        diagnostics: &[Value],
+    ) -> Result<i64, LspError> {
+        self.send_request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": range.start.line, "character": range.start.character },
+                    "end": { "line": range.end.line, "character": range.end.character }
+                },
+                "context": { "diagnostics": diagnostics }
+            }),
+        )
+    }
+
+    /// Answer a server-to-client request (configuration, registration, applyEdit).
+    pub fn respond(&mut self, id: &Value, result: Value) -> Result<(), LspError> {
+        let message = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        self.transport.send(&encode_message(&message)?)
+    }
+
+    pub fn respond_error(&mut self, id: &Value, code: i64, message: &str) -> Result<(), LspError> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        });
+        self.transport.send(&encode_message(&payload)?)
+    }
+
+    /// The method a request id was issued for, if it is still outstanding.
+    pub fn take_pending(&mut self, id: i64) -> Option<String> {
+        self.pending.remove(&id)
+    }
+
     pub fn shutdown(&mut self) -> Result<i64, LspError> {
         let id = self.send_request("shutdown", Value::Null)?;
         self.state = ServerState::Shutdown;
@@ -384,6 +660,13 @@ impl<T: Transport> Client<T> {
 
     pub fn exit(&mut self) -> Result<(), LspError> {
         self.send_notification("exit", Value::Null)
+    }
+
+    /// Wait up to `timeout` for one message and classify it. Used by the
+    /// workbench's server thread, which must stay responsive to its own queue.
+    pub fn next_event_timeout(&mut self, timeout: std::time::Duration) -> Option<Event> {
+        let message = self.transport.receive_timeout(timeout).ok()??;
+        Some(self.handle(&message))
     }
 
     /// Pump one batch of messages from the transport and classify them.

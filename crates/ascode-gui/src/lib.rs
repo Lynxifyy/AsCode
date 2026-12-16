@@ -7,6 +7,8 @@ mod chrome;
 mod completion;
 mod editing;
 mod icons;
+mod lsp;
+mod scm;
 
 use std::path::{Path, PathBuf};
 
@@ -65,6 +67,10 @@ enum PaletteMode {
     Files,
     GotoLine,
     Language,
+    Symbols,
+    References,
+    CodeActions,
+    Rename,
 }
 
 /// In-app file browser. Android has no OS file dialog and scoped storage
@@ -545,7 +551,7 @@ pub struct EditorApp {
     pending_accept: Option<usize>,
     text_changed: bool,
     problems: Vec<editing::Problem>,
-    problems_key: (usize, u64),
+    problems_key: (usize, u64, u64),
     split: bool,
     split_doc: usize,
     toast: Option<Toast>,
@@ -556,6 +562,17 @@ pub struct EditorApp {
     word_wrap: bool,
     pending_recent: Option<PathBuf>,
     recent: Vec<PathBuf>,
+    scm: scm::ScmState,
+    diff_tab: Option<scm::DiffTab>,
+    show_diff: bool,
+    lsp: lsp::LspManager,
+    lsp_dirty: bool,
+    lsp_change_at: Option<std::time::Instant>,
+    lsp_epoch: u64,
+    hover_card: Option<HoverCard>,
+    signature_hint: Option<(String, std::time::Instant)>,
+    completion_token: Option<u64>,
+    code_actions: Vec<ascode_lsp::CodeAction>,
 }
 
 const TITLE_HEIGHT: f32 = 35.0;
@@ -669,6 +686,7 @@ impl EditorApp {
         if ascode_platform::PlatformKind::current() == ascode_platform::PlatformKind::Android {
             seed_workspace(&root);
         }
+        let settings_for_lsp = settings.clone();
         let mut app = EditorApp {
             settings,
             theme,
@@ -711,7 +729,7 @@ impl EditorApp {
             pending_accept: None,
             text_changed: false,
             problems: Vec::new(),
-            problems_key: (0, 0),
+            problems_key: (0, 0, 0),
             split: false,
             split_doc: 0,
             toast: None,
@@ -722,6 +740,17 @@ impl EditorApp {
             word_wrap: false,
             pending_recent: None,
             recent,
+            scm: scm::ScmState::new(&root),
+            diff_tab: None,
+            show_diff: false,
+            lsp: lsp::LspManager::new(&root, &settings_for_lsp),
+            lsp_dirty: false,
+            lsp_change_at: None,
+            lsp_epoch: 0,
+            hover_card: None,
+            signature_hint: None,
+            completion_token: None,
+            code_actions: Vec::new(),
         };
         app.refresh_tree();
         app.open_welcome();
@@ -784,6 +813,11 @@ impl EditorApp {
                 self.active = self.open.len() - 1;
                 self.needs_job = true;
                 self.status = format!("Opened {}", path.display());
+                let doc = &self.open[self.active];
+                let (language, doc_path, text) =
+                    (doc.language.clone(), doc.path.clone(), doc.text.clone());
+                self.lsp.ensure(&language, &self.root);
+                self.lsp.open(&language, &doc_path, &text);
                 log::info!(
                     "opened {} language={} active={}",
                     path.display(),
@@ -835,6 +869,10 @@ impl EditorApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
             self.notify(format!("Saved {name}"));
+            if let Some(doc) = self.open.iter().find(|doc| doc.path == path) {
+                let (language, text) = (doc.language.clone(), doc.text.clone());
+                self.lsp.save(&language, &path, &text);
+            }
         }
     }
 
@@ -851,6 +889,36 @@ impl EditorApp {
                 self.open_palette(PaletteMode::Commands)
             }
             "workbench.action.gotoLine" => self.open_palette(PaletteMode::GotoLine),
+            "editor.action.revealDefinition" | "editor.action.goToDefinition" => {
+                self.request_definition()
+            }
+            "editor.action.revealReferences" | "editor.action.goToReferences" => {
+                self.request_references()
+            }
+            "editor.action.rename" => {
+                let name = self
+                    .open
+                    .get(self.active)
+                    .map(|doc| doc.title())
+                    .unwrap_or_default();
+                self.palette = Some(Palette {
+                    query: String::new(),
+                    items: Vec::new(),
+                    mode: PaletteMode::Rename,
+                    selected: 0,
+                });
+                self.status = format!("Rename symbol in {name}");
+            }
+            "editor.action.formatDocument" => self.request_format(),
+            "workbench.action.gotoSymbol" => self.request_symbols(),
+            "editor.action.quickFix" => self.request_code_actions(),
+            "editor.action.showHover" => self.request_hover(),
+            "workbench.view.explorer" => self.menu_action("view.explorer"),
+            "workbench.view.search" => self.menu_action("view.search"),
+            "workbench.view.scm" | "scm.refreshAll" => self.menu_action("view.sourceControl"),
+            "workbench.view.run" => self.menu_action("view.run"),
+            "workbench.view.extensions" => self.menu_action("view.extensions"),
+            "scm.refresh" | "scm.commit" | "scm.stash" => self.menu_action(id),
             "workbench.action.toggleSidebarVisibility" => self.sidebar = !self.sidebar,
             "workbench.action.togglePanel" => self.panel = !self.panel,
             "workbench.action.terminal.toggleTerminal" => {
@@ -959,12 +1027,6 @@ impl EditorApp {
             }
             "editor.action.nextMatchFindAction" => self.find_step(1),
             "editor.action.previousMatchFindAction" => self.find_step(-1),
-            "editor.action.formatDocument" => {
-                self.status = "No formatter configured for this document".into()
-            }
-            "editor.action.rename" => {
-                self.status = "Rename needs a language server; start one from Settings".into()
-            }
             "editor.action.addSelectionToNextFindMatch" => self.select_next_occurrence(),
             other => self.status = format!("Command not wired to the UI yet: {other}"),
         }
@@ -1050,6 +1112,10 @@ impl EditorApp {
                 .into_iter()
                 .map(|id| (id.as_str().to_string(), id.display().to_string()))
                 .collect(),
+            PaletteMode::Symbols
+            | PaletteMode::References
+            | PaletteMode::CodeActions
+            | PaletteMode::Rename => Vec::new(),
         };
         self.palette = Some(Palette {
             query: String::new(),
@@ -1115,10 +1181,23 @@ impl EditorApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Alt chords (Shift+Alt+F) also produce a text event, which would be
+        // typed into the editor on the way past.
+        if ctx.input(|i| i.modifiers.alt) {
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|event| !matches!(event, egui::Event::Text(_)))
+            });
+        }
         // Ctrl+Space is the standard "show suggestions" chord and egui has no
         // binding for it, so it is consumed here.
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Space)) {
             self.completion_forced = true;
+        }
+        // Ctrl+. is the quick-fix chord; egui names the key `Period`, so it is
+        // matched here instead of through the keymap table.
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Period)) {
+            self.request_code_actions();
         }
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
@@ -1499,7 +1578,27 @@ impl EditorApp {
                 self.show_activity(Activity::Search);
                 self.focus_search = true;
             }
-            "view.sourceControl" => self.show_activity(Activity::SourceControl),
+            "view.sourceControl" => {
+                self.show_activity(Activity::SourceControl);
+                self.scm.refresh();
+            }
+            "scm.refresh" => {
+                self.show_activity(Activity::SourceControl);
+                self.scm.refresh();
+                self.status = format!("{} change(s)", self.scm.change_count());
+            }
+            "scm.commit" => {
+                self.show_activity(Activity::SourceControl);
+                self.apply_scm_action(scm::Action::Commit);
+            }
+            "scm.stash" => {
+                self.show_activity(Activity::SourceControl);
+                self.apply_scm_action(scm::Action::Stash);
+            }
+            "scm.refreshAll" => {
+                self.show_activity(Activity::SourceControl);
+                self.scm.refresh();
+            }
             "view.run" => self.show_activity(Activity::Run),
             "view.extensions" => self.show_activity(Activity::Extensions),
             "view.problems" => {
@@ -1546,6 +1645,92 @@ impl EditorApp {
         }
     }
 
+    /// Run one source-control action, then refresh the view from git. Every
+    /// git mutation funnels through here so the sidebar can never drift.
+    fn apply_scm_action(&mut self, action: scm::Action) {
+        let Some(repo) = self.scm.repo.clone() else {
+            self.status = "This workspace is not a git repository".into();
+            return;
+        };
+        let result: Result<String, String> = (|| match action {
+            scm::Action::Stage(paths) => {
+                let count = paths.len();
+                repo.stage(&paths).map_err(|e| e.to_string())?;
+                Ok(format!("Staged {count} file(s)"))
+            }
+            scm::Action::Unstage(paths) => {
+                let count = paths.len();
+                repo.unstage(&paths).map_err(|e| e.to_string())?;
+                Ok(format!("Unstaged {count} file(s)"))
+            }
+            scm::Action::Discard { tracked, untracked } => {
+                let count = tracked.len() + untracked.len();
+                repo.discard(&tracked, &untracked)
+                    .map_err(|e| e.to_string())?;
+                Ok(format!("Discarded changes in {count} file(s)"))
+            }
+            scm::Action::Commit => {
+                let message = self.scm.message.trim().to_string();
+                let amend = self.scm.amend;
+                let hash = repo.commit(&message, amend).map_err(|e| e.to_string())?;
+                self.scm.message.clear();
+                Ok(format!("Committed {hash}"))
+            }
+            scm::Action::Checkout(branch) => {
+                repo.checkout(&branch).map_err(|e| e.to_string())?;
+                Ok(format!("Checked out {branch}"))
+            }
+            scm::Action::CreateBranch(name) => {
+                repo.create_branch(&name).map_err(|e| e.to_string())?;
+                self.scm.new_branch = None;
+                Ok(format!("Created branch {name}"))
+            }
+            scm::Action::Stash => {
+                repo.stash_push(Some("AsCode stash"))
+                    .map_err(|e| e.to_string())?;
+                Ok("Stashed all changes".into())
+            }
+            scm::Action::StashPop(index) => {
+                repo.stash_pop(index).map_err(|e| e.to_string())?;
+                Ok("Restored stash".into())
+            }
+            scm::Action::ShowDiff { path, staged } => {
+                let tab = scm::open_diff(Some(&repo), Some(&path), staged, None)?;
+                self.diff_tab = Some(tab);
+                self.show_diff = true;
+                self.show_welcome = false;
+                Ok(String::new())
+            }
+            scm::Action::ShowCommit(hash) => {
+                let tab = scm::open_diff(Some(&repo), None, false, Some(&hash))?;
+                self.diff_tab = Some(tab);
+                self.show_diff = true;
+                self.show_welcome = false;
+                Ok(String::new())
+            }
+            scm::Action::OpenFile(path) => {
+                let full = self.root.join(&path);
+                if full.is_file() {
+                    self.open_path(&full);
+                    self.show_diff = false;
+                    Ok(String::new())
+                } else {
+                    Err(format!("{path} was deleted"))
+                }
+            }
+            scm::Action::Refresh => Ok(String::new()),
+        })();
+        self.scm.refresh();
+        match result {
+            Ok(message) if !message.is_empty() => self.status = message,
+            Ok(_) => {}
+            Err(error) => {
+                self.status = error.clone();
+                self.scm.error = Some(error);
+            }
+        }
+    }
+
     fn show_activity(&mut self, activity: Activity) {
         self.activity = activity;
         self.sidebar = true;
@@ -1564,11 +1749,20 @@ impl EditorApp {
             self.show_welcome = false;
             return;
         }
+        if self.diff_tab.is_some() && slot == self.open.len() + 1 {
+            self.diff_tab = None;
+            self.show_diff = false;
+            if !self.open.is_empty() {
+                self.active = self.active.min(self.open.len() - 1);
+            }
+            return;
+        }
         let index = slot - 1;
         if index >= self.open.len() {
             return;
         }
         let doc = self.open.remove(index);
+        self.lsp.close(&doc.language, &doc.path);
         self.tabs.close(&doc.uri);
         if self.open.is_empty() {
             self.active = 0;
@@ -1712,12 +1906,13 @@ impl EditorApp {
                 match self.activity {
                     Activity::Explorer => self.explorer_view(ui),
                     Activity::Search => self.search_view(ui),
-                    Activity::SourceControl => empty_view(
-                        ui,
-                        colors,
-                        "No source control providers registered.",
-                        "AsCode has no Git integration yet; files are edited in place.",
-                    ),
+                    Activity::SourceControl => {
+                        self.scm.refresh_if_stale(std::time::Duration::from_secs(5));
+                        let action = scm::view(ui, &mut self.scm, &colors);
+                        if let Some(action) = action {
+                            self.apply_scm_action(action);
+                        }
+                    }
                     Activity::Run => empty_view(
                         ui,
                         colors,
@@ -2142,11 +2337,17 @@ impl EditorApp {
                     };
                     tabs.push((index + 1, title));
                 }
+                if let Some(diff) = self.diff_tab.as_ref() {
+                    tabs.push((self.open.len() + 1, diff.title.clone()));
+                }
+                let diff_slot = self.diff_tab.as_ref().map(|_| self.open.len() + 1);
                 for (slot, title) in tabs {
                     let selected = if slot == 0 {
                         self.show_welcome
+                    } else if Some(slot) == diff_slot {
+                        self.show_diff
                     } else {
-                        !self.show_welcome && self.active == slot - 1
+                        !self.show_welcome && !self.show_diff && self.active == slot - 1
                     };
                     let font = egui::FontId::proportional(13.0);
                     let galley = ui.painter().layout_no_wrap(title, font, colors.text);
@@ -2243,9 +2444,14 @@ impl EditorApp {
                 if let Some(slot) = click {
                     if slot == 0 {
                         self.show_welcome = true;
+                        self.show_diff = false;
+                    } else if Some(slot) == diff_slot {
+                        self.show_diff = true;
+                        self.show_welcome = false;
                     } else {
                         self.active = slot - 1;
                         self.show_welcome = false;
+                        self.show_diff = false;
                         self.tabs.set_active(self.active);
                         self.needs_job = true;
                     }
@@ -2257,7 +2463,7 @@ impl EditorApp {
     }
 
     fn breadcrumbs(&mut self, ctx: &egui::Context) {
-        if self.show_welcome {
+        if self.show_welcome || self.show_diff {
             return;
         }
         let Some(path) = self.open.get(self.active).map(|doc| doc.path.clone()) else {
@@ -2375,15 +2581,24 @@ impl EditorApp {
                         );
                         response
                     };
-                let branch = if self.root.join(".git").exists() {
-                    "main".to_string()
-                } else {
-                    self.root
+                let branch = match self.scm.repo.as_ref() {
+                    Some(_) => {
+                        let changes = self.scm.change_count();
+                        if changes > 0 {
+                            format!("{}  {changes}△", self.scm.current_branch())
+                        } else {
+                            self.scm.current_branch()
+                        }
+                    }
+                    None => self
+                        .root
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "workspace".into())
+                        .unwrap_or_else(|| "workspace".into()),
                 };
-                left_item(ui, &branch, "branch", Some(icons::Icon::Branch));
+                if left_item(ui, &branch, "branch", Some(icons::Icon::Branch)).clicked() {
+                    self.show_activity(Activity::SourceControl);
+                }
                 let errors = self.problems.iter().filter(|p| p.is_error()).count();
                 let warnings = self.problems.len() - errors;
                 if left_item(ui, &errors.to_string(), "errors", Some(icons::Icon::Error)).clicked()
@@ -2603,6 +2818,9 @@ impl EditorApp {
                                             editing::Severity::Error => {
                                                 egui::Color32::from_rgb(0xF1, 0x4C, 0x4C)
                                             }
+                                            editing::Severity::Info => {
+                                                egui::Color32::from_rgb(0x37, 0x94, 0xFF)
+                                            }
                                             editing::Severity::Warning => {
                                                 egui::Color32::from_rgb(0xCC, 0xA7, 0x00)
                                             }
@@ -2737,6 +2955,13 @@ impl EditorApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(colors.editor))
             .show(ctx, |ui| {
+                if self.show_diff {
+                    if let Some(tab) = self.diff_tab.as_ref() {
+                        scm::diff_view(ui, tab, &colors);
+                        return;
+                    }
+                    self.show_diff = false;
+                }
                 if self.show_welcome {
                     self.welcome(ui);
                     return;
@@ -2935,16 +3160,23 @@ impl EditorApp {
         if output.response.changed() {
             self.needs_job = true;
             self.text_changed = true;
+            self.lsp_dirty = true;
+            self.lsp_change_at = Some(std::time::Instant::now());
         }
+        // `cursor_range` is `None` whenever the editor does not hold focus (the
+        // palette, for one). Keeping the last known caret there is what lets
+        // commands run against the right position after focus moved away.
         if active {
-            self.caret_char = caret_index;
-            self.caret_screen = Some(caret_rect);
-            let byte = text
-                .char_indices()
-                .nth(caret_index)
-                .map(|(offset, _)| offset)
-                .unwrap_or(text.len());
-            self.cursor = doc.buffer.position_at(byte);
+            if let Some(range) = output.cursor_range {
+                self.caret_char = range.primary.index;
+                self.caret_screen = Some(caret_rect);
+                let byte = text
+                    .char_indices()
+                    .nth(range.primary.index)
+                    .map(|(offset, _)| offset)
+                    .unwrap_or(text.len());
+                self.cursor = doc.buffer.position_at(byte);
+            }
         }
         doc.sync_from_editor();
         if doc.dirty {
@@ -3187,6 +3419,21 @@ impl EditorApp {
             .map(|state| state.selected.min(items.len() - 1))
             .unwrap_or(0);
         self.completion = Some(CompletionState { items, selected });
+        let (language, path) = (doc.language.clone(), doc.path.clone());
+        let (line, character) = line_char_of(&doc.text, caret);
+        let opened_call = typed == Some('(');
+        if opened_call {
+            self.request_signature();
+        }
+        self.completion_token = self.lsp.request(
+            &language,
+            lsp::Kind::Completion,
+            &path,
+            line,
+            character,
+            None,
+            None,
+        );
     }
 
     /// The suggestion list, anchored under the caret.
@@ -3482,12 +3729,605 @@ impl EditorApp {
     }
 
     /// Re-run the cheap diagnostics when the document changed.
+    /// Debounced document sync plus the server event pump.
+    fn pump_language_servers(&mut self, ctx: &egui::Context) {
+        if self.lsp_dirty {
+            let due = self
+                .lsp_change_at
+                .map(|at| at.elapsed() >= std::time::Duration::from_millis(220))
+                .unwrap_or(true);
+            if due {
+                self.lsp_dirty = false;
+                if let Some(doc) = self.open.get(self.active) {
+                    let (language, path, text) =
+                        (doc.language.clone(), doc.path.clone(), doc.text.clone());
+                    self.lsp.change(&language, &path, &text);
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+        for response in self.lsp.poll() {
+            self.handle_lsp(response);
+        }
+        if let Some(card) = self.hover_card.as_ref() {
+            if std::time::Instant::now() > card.expires {
+                self.hover_card = None;
+            }
+        }
+        // Servers talk on their own schedule; keep the frame loop turning so
+        // diagnostics land without the user touching anything.
+        if self.lsp.any_started() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn handle_lsp(&mut self, response: lsp::Response) {
+        match response {
+            lsp::Response::Ready { language } => {
+                self.status = format!("{language}: language server ready");
+                let docs: Vec<(PathBuf, String)> = self
+                    .open
+                    .iter()
+                    .filter(|doc| doc.language == language)
+                    .map(|doc| (doc.path.clone(), doc.text.clone()))
+                    .collect();
+                for (path, text) in docs {
+                    self.lsp.open(&language, &path, &text);
+                }
+                self.problems_key = (0, 0, 0);
+                self.refresh_problems();
+            }
+            lsp::Response::Failed { language, message } => {
+                self.notify(format!(
+                    "{language}: language server unavailable ({message})"
+                ));
+            }
+            lsp::Response::Diagnostics { .. } => {
+                self.lsp_epoch += 1;
+                self.refresh_problems();
+            }
+            lsp::Response::Reply {
+                kind,
+                token,
+                result,
+                ..
+            } => self.apply_lsp_reply(kind, token, result),
+            lsp::Response::ReplyFailed { kind, message, .. } => {
+                self.status = format!("{}: {message}", lsp_kind_label(kind));
+            }
+            lsp::Response::Log { .. } => {}
+        }
+    }
+
+    fn apply_lsp_reply(&mut self, kind: lsp::Kind, token: u64, result: serde_json::Value) {
+        match kind {
+            lsp::Kind::Completion => {
+                if self.completion_token != Some(token) {
+                    return;
+                }
+                let items = ascode_lsp::parse_completion(&result);
+                if items.is_empty() {
+                    return;
+                }
+                let Some(state) = self.completion.as_mut() else {
+                    return;
+                };
+                let mut merged: Vec<completion::Item> = items
+                    .into_iter()
+                    .map(|item| completion::Item {
+                        label: item.label.clone(),
+                        insert: snippet_to_plain(&item.insert_text),
+                        kind: completion_kind(item.kind),
+                        detail: item
+                            .detail
+                            .or_else(|| item.documentation.map(|doc| first_line(&doc)))
+                            .unwrap_or_else(|| "language server".into()),
+                    })
+                    .collect();
+                for existing in &state.items {
+                    if !merged.iter().any(|item| item.label == existing.label) {
+                        merged.push(existing.clone());
+                    }
+                }
+                merged.truncate(60);
+                state.items = merged;
+                state.selected = state.selected.min(state.items.len().saturating_sub(1));
+            }
+            lsp::Kind::Hover => {
+                let Some(hover) = ascode_lsp::parse_hover(&result) else {
+                    self.status = "No hover information".into();
+                    return;
+                };
+                let at = self
+                    .caret_screen
+                    .map(|rect| rect.left_bottom() + egui::vec2(0.0, 4.0))
+                    .unwrap_or(egui::Pos2::new(24.0, 120.0));
+                self.hover_card = Some(HoverCard {
+                    text: hover.text,
+                    at,
+                    expires: std::time::Instant::now() + std::time::Duration::from_secs(20),
+                });
+            }
+            lsp::Kind::Definition => {
+                let locations = ascode_lsp::parse_locations(&result);
+                match locations.first() {
+                    Some(location) => {
+                        let uri = location.uri.clone();
+                        let (line, character) =
+                            (location.range.start.line, location.range.start.character);
+                        self.goto_location(&uri, line, character);
+                        self.notify(format!("Definition: line {}", line + 1));
+                    }
+                    None => self.notify("No definition found"),
+                }
+            }
+            lsp::Kind::References => {
+                let locations = ascode_lsp::parse_locations(&result);
+                if locations.is_empty() {
+                    self.notify("No references found");
+                    return;
+                }
+                let count = locations.len();
+                let items = self.location_items(&locations);
+                self.palette = Some(Palette {
+                    query: String::new(),
+                    items,
+                    mode: PaletteMode::References,
+                    selected: 0,
+                });
+                self.status = format!("{count} reference(s)");
+            }
+            lsp::Kind::Symbols => {
+                let symbols = ascode_lsp::parse_symbols(&result);
+                if symbols.is_empty() {
+                    self.notify("No symbols in this file");
+                    return;
+                }
+                let uri = self
+                    .open
+                    .get(self.active)
+                    .map(|doc| lsp::path_to_uri(&doc.path))
+                    .unwrap_or_default();
+                let mut flat = Vec::new();
+                flatten_symbols(&symbols, 0, &mut flat);
+                let items: Vec<(String, String)> = flat
+                    .into_iter()
+                    .map(|(label, line, character)| (format!("{uri}:{line}:{character}"), label))
+                    .collect();
+                self.palette = Some(Palette {
+                    query: String::new(),
+                    items,
+                    mode: PaletteMode::Symbols,
+                    selected: 0,
+                });
+            }
+            lsp::Kind::Rename => {
+                let edit = ascode_lsp::parse_workspace_edit(&result);
+                let files = self.apply_workspace_edit(&edit);
+                if files == 0 {
+                    self.notify("Rename produced no edits");
+                } else {
+                    self.notify(format!("Renamed symbols in {files} file(s)"));
+                }
+            }
+            lsp::Kind::Format => {
+                let edits = ascode_lsp::parse_text_edits(&result);
+                if edits.is_empty() {
+                    self.notify("Already formatted");
+                } else if self.apply_edits_to_active(&edits) {
+                    self.notify("Formatted document");
+                }
+            }
+            lsp::Kind::CodeActions => {
+                let actions = ascode_lsp::parse_code_actions(&result);
+                if actions.is_empty() {
+                    self.notify("No code actions available");
+                    return;
+                }
+                let items = actions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, action)| {
+                        let label = match &action.kind {
+                            Some(kind) => format!("{}  ({kind})", action.title),
+                            None => action.title.clone(),
+                        };
+                        (index.to_string(), label)
+                    })
+                    .collect();
+                self.code_actions = actions;
+                self.palette = Some(Palette {
+                    query: String::new(),
+                    items,
+                    mode: PaletteMode::CodeActions,
+                    selected: 0,
+                });
+            }
+            lsp::Kind::Signature => {
+                let help = ascode_lsp::parse_signature_help(&result);
+                self.signature_hint = help.active().map(|signature| {
+                    let parameter = help
+                        .active_parameter
+                        .and_then(|index| signature.parameters.get(index))
+                        .map(|param| param.label.clone())
+                        .unwrap_or_default();
+                    let text = if parameter.is_empty() {
+                        signature.label.clone()
+                    } else {
+                        format!("{}   ▸ {parameter}", signature.label)
+                    };
+                    (text, std::time::Instant::now())
+                });
+            }
+        }
+    }
+
+    fn location_items(&self, locations: &[ascode_lsp::Location]) -> Vec<(String, String)> {
+        locations
+            .iter()
+            .map(|location| {
+                let path = lsp::uri_to_path(&location.uri);
+                let name = path
+                    .as_deref()
+                    .and_then(|path| path.strip_prefix(&self.root).ok())
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| location.uri.clone());
+                (
+                    format!(
+                        "{}:{}:{}",
+                        location.uri, location.range.start.line, location.range.start.character
+                    ),
+                    format!(
+                        "{name}:{}:{}",
+                        location.range.start.line + 1,
+                        location.range.start.character + 1
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// Open `uri` and put the caret at `line`/`character` (zero based).
+    fn goto_location(&mut self, uri: &str, line: u32, character: u32) {
+        let Some(path) = lsp::uri_to_path(uri) else {
+            self.status = format!("Cannot open {uri}");
+            return;
+        };
+        self.open_path(&path);
+        let Some(doc) = self.open.get(self.active) else {
+            return;
+        };
+        let caret = caret_of(&doc.text, line, character);
+        self.set_caret(caret);
+        self.needs_job = true;
+        self.show_diff = false;
+    }
+
+    fn apply_edits_to_active(&mut self, edits: &[ascode_lsp::TextEdit]) -> bool {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return false;
+        };
+        let updated = apply_text_edits(&doc.text, edits);
+        doc.text = updated;
+        doc.dirty = true;
+        doc.sync_from_editor();
+        // The server computed these edits from its own copy; without pushing the
+        // result back, the next request is answered against stale text.
+        self.lsp_dirty = true;
+        self.needs_job = true;
+        self.problems_key = (0, 0, 0);
+        true
+    }
+
+    fn apply_workspace_edit(&mut self, edit: &ascode_lsp::WorkspaceEdit) -> usize {
+        let mut files = 0;
+        for (uri, edits) in &edit.changes {
+            let Some(path) = lsp::uri_to_path(uri) else {
+                continue;
+            };
+            if edits.is_empty() {
+                continue;
+            }
+            if self.open.iter().all(|doc| doc.path != path) {
+                self.open_path(&path);
+            }
+            let Some(index) = self.open.iter().position(|doc| doc.path == path) else {
+                continue;
+            };
+            let updated = apply_text_edits(&self.open[index].text, edits);
+            let doc = &mut self.open[index];
+            doc.text = updated;
+            doc.dirty = true;
+            doc.sync_from_editor();
+            files += 1;
+        }
+        self.lsp_dirty = true;
+        self.needs_job = true;
+        self.problems_key = (0, 0, 0);
+        files
+    }
+
+    fn apply_code_action(&mut self, index: usize) {
+        let Some(action) = self.code_actions.get(index).cloned() else {
+            return;
+        };
+        match action.edit {
+            Some(edit) => {
+                let files = self.apply_workspace_edit(&edit);
+                self.notify(format!("{} ({files} file(s))", action.title));
+            }
+            None => match action.command {
+                Some(command) => self.notify(format!(
+                    "{} needs the server command `{command}`",
+                    action.title
+                )),
+                None => self.notify(format!("{} has no edits", action.title)),
+            },
+        }
+    }
+
+    fn perform_rename(&mut self, new_name: &str) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        let new_name = new_name.trim().to_string();
+        if new_name.is_empty() {
+            return;
+        }
+        match self.lsp.request(
+            &language,
+            lsp::Kind::Rename,
+            &path,
+            line,
+            character,
+            Some(new_name.clone()),
+            None,
+        ) {
+            Some(_) => self.status = format!("Renaming to {new_name}…"),
+            None => self.notify(format!("{language}: no language server is running")),
+        }
+    }
+
+    fn request_hover(&mut self) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        if self
+            .lsp
+            .request(
+                &language,
+                lsp::Kind::Hover,
+                &path,
+                line,
+                character,
+                None,
+                None,
+            )
+            .is_none()
+        {
+            self.notify(format!("{language}: no language server is running"));
+        }
+    }
+
+    fn request_definition(&mut self) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        if self
+            .lsp
+            .request(
+                &language,
+                lsp::Kind::Definition,
+                &path,
+                line,
+                character,
+                None,
+                None,
+            )
+            .is_none()
+        {
+            self.notify(format!("{language}: no language server is running"));
+        }
+    }
+
+    fn request_references(&mut self) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        if self
+            .lsp
+            .request(
+                &language,
+                lsp::Kind::References,
+                &path,
+                line,
+                character,
+                None,
+                None,
+            )
+            .is_none()
+        {
+            self.notify(format!("{language}: no language server is running"));
+        }
+    }
+
+    fn request_symbols(&mut self) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        if self
+            .lsp
+            .request(
+                &language,
+                lsp::Kind::Symbols,
+                &path,
+                line,
+                character,
+                None,
+                None,
+            )
+            .is_none()
+        {
+            self.notify(format!("{language}: no language server is running"));
+        }
+    }
+
+    fn request_format(&mut self) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        if self
+            .lsp
+            .request(
+                &language,
+                lsp::Kind::Format,
+                &path,
+                line,
+                character,
+                None,
+                None,
+            )
+            .is_none()
+        {
+            self.notify(format!("{language}: no language server is running"));
+        }
+    }
+
+    fn request_code_actions(&mut self) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        // Servers match assists against the range they cover, so widen a
+        // caret-only request to the diagnostic under the caret.
+        let end = self
+            .lsp
+            .diagnostics_for(&path)
+            .iter()
+            .find(|d| {
+                (d.line, d.character) <= (line, character)
+                    && (line, character) <= (d.end_line, d.end_character)
+            })
+            .map(|d| (d.end_line, d.end_character))
+            .unwrap_or((line, character));
+        let range = Some((line, character, end.0, end.1));
+        if self
+            .lsp
+            .request(
+                &language,
+                lsp::Kind::CodeActions,
+                &path,
+                line,
+                character,
+                None,
+                range,
+            )
+            .is_none()
+        {
+            self.notify(format!("{language}: no language server is running"));
+        }
+    }
+
+    fn request_signature(&mut self) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            return;
+        };
+        self.lsp.request(
+            &language,
+            lsp::Kind::Signature,
+            &path,
+            line,
+            character,
+            None,
+            None,
+        );
+    }
+
+    /// Language, path and zero-based caret position of the active document.
+    fn caret_context(&self) -> Option<(String, PathBuf, u32, u32)> {
+        let doc = self.open.get(self.active)?;
+        let (line, character) = line_char_of(&doc.text, self.caret_char);
+        Some((doc.language.clone(), doc.path.clone(), line, character))
+    }
+
+    /// Signature help for the call the caret is inside, shown above it.
+    fn signature_popup(&mut self, ctx: &egui::Context) {
+        let Some((text, shown)) = self.signature_hint.as_ref() else {
+            return;
+        };
+        if shown.elapsed() > std::time::Duration::from_secs(10) {
+            self.signature_hint = None;
+            return;
+        }
+        let Some(caret) = self.caret_screen else {
+            return;
+        };
+        let colors = self.colors;
+        let screen = ctx.content_rect();
+        let pos = egui::pos2(
+            caret
+                .left()
+                .clamp(screen.left() + 8.0, (screen.right() - 320.0).max(8.0)),
+            (caret.top() - 30.0).max(screen.top() + 8.0),
+        );
+        egui::Area::new(egui::Id::new("signature-help"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(colors.side_bar)
+                    .stroke(egui::Stroke::new(1.0_f32, colors.border))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(text)
+                                .font(egui::FontId::monospace(11.5))
+                                .color(colors.text),
+                        );
+                    });
+            });
+    }
+
+    /// The hover result, as a floating card under the caret.
+    fn hover_card(&mut self, ctx: &egui::Context) {
+        let Some(card) = self.hover_card.as_ref() else {
+            return;
+        };
+        let colors = self.colors;
+        let screen = ctx.content_rect();
+        let width = 460.0_f32.min(screen.width() - 24.0);
+        let mut close = false;
+        egui::Area::new(egui::Id::new("hover-card"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(card.at)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(colors.side_bar)
+                    .stroke(egui::Stroke::new(1.0_f32, colors.border))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                hover_markdown(ui, &card.text, colors);
+                            });
+                        if ui.small_button("Dismiss").clicked() {
+                            close = true;
+                        }
+                    });
+            });
+        if close {
+            self.hover_card = None;
+        }
+    }
+
     fn refresh_problems(&mut self) {
         let Some(doc) = self.open.get(self.active) else {
             self.problems.clear();
             return;
         };
-        let key = (doc.text.len(), doc.buffer.version());
+        let key = (doc.text.len(), doc.buffer.version(), self.lsp_epoch);
         if key == self.problems_key {
             return;
         }
@@ -3496,9 +4336,23 @@ impl EditorApp {
         let code = editing::code_only(&doc.tokens);
         let mut known: Vec<&'static str> = doc.highlighter.keywords().to_vec();
         known.extend_from_slice(doc.highlighter.types());
-        let mut found = editing::problems(&code, &raw);
+        // A language server reports far more than the heuristic pass can, so
+        // when one is attached its diagnostics replace the syntactic guesses
+        // instead of being mixed with them.
+        let mut found: Vec<editing::Problem> = if self.lsp.running(&doc.language) {
+            self.lsp
+                .diagnostics_for(&doc.path)
+                .iter()
+                .map(lsp_problem)
+                .collect()
+        } else {
+            editing::problems(&code, &raw)
+        };
         found.extend(editing::keyword_typos(&code, &raw, &known));
         found.sort_by_key(|problem| (problem.line, problem.character));
+        found.dedup_by(|a, b| {
+            a.line == b.line && a.character == b.character && a.message == b.message
+        });
         self.problems = found;
     }
 
@@ -3770,6 +4624,10 @@ impl EditorApp {
             PaletteMode::Files => "Go to File",
             PaletteMode::GotoLine => "Go to Line",
             PaletteMode::Language => "Change Language Mode",
+            PaletteMode::Symbols => "Go to Symbol in File",
+            PaletteMode::References => "References",
+            PaletteMode::CodeActions => "Code Actions",
+            PaletteMode::Rename => "Rename Symbol",
         })
         .collapsible(false)
         .resizable(true)
@@ -3812,19 +4670,41 @@ impl EditorApp {
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if palette.mode == PaletteMode::GotoLine {
                         let line: u32 = palette.query.parse().unwrap_or(1);
-                        if ui.button(format!("Go to line {line}")).clicked() {
+                        if ui.button(format!("Go to line {line}")).clicked() || enter {
                             self.goto_line(line);
                             close = true;
                         }
                         return;
                     }
-                    for (index, (id, label)) in matches.iter().enumerate() {
+                    if palette.mode == PaletteMode::Rename {
+                        let name = palette.query.clone();
+                        let go = enter && !name.trim().is_empty();
                         if ui
-                            .selectable_label(index == palette.selected, label)
+                            .add_enabled(
+                                !name.trim().is_empty(),
+                                egui::Button::new(format!("Rename to {name}")),
+                            )
                             .clicked()
+                            || go
                         {
+                            self.perform_rename(&name);
+                            close = true;
+                        }
+                        ui.label(
+                            egui::RichText::new("Type the new name, then press Enter.")
+                                .size(11.0)
+                                .color(self.colors.muted),
+                        );
+                        return;
+                    }
+                    for (index, (id, label)) in matches.iter().enumerate() {
+                        let added = ui
+                            .selectable_label(index == palette.selected, label)
+                            .clicked();
+                        if added {
                             chosen = Some(id.clone());
                         }
                     }
@@ -3835,32 +4715,56 @@ impl EditorApp {
                     }
                 });
             if let Some(id) = chosen {
-                match palette.mode {
-                    PaletteMode::Commands => self.run_command(&id),
-                    PaletteMode::Files => self.open_path(Path::new(&id)),
-                    PaletteMode::Language => self.set_language(&id),
-                    PaletteMode::GotoLine => {}
-                }
+                let query = palette.query.clone();
+                self.palette_choose(palette.mode, &id, &query);
                 close = true;
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // Modes handled inside the list area act on Enter themselves; running
+            // this as well applied their edit twice.
+            if !close && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 if let Some((id, _)) = matches.get(palette.selected).or_else(|| matches.first()) {
                     let id = id.clone();
-                    match palette.mode {
-                        PaletteMode::Commands => self.run_command(&id),
-                        PaletteMode::Files => self.open_path(Path::new(&id)),
-                        PaletteMode::Language => self.set_language(&id),
-                        PaletteMode::GotoLine => {
-                            let line: u32 = palette.query.parse().unwrap_or(1);
-                            self.goto_line(line);
-                        }
-                    }
+                    let query = palette.query.clone();
+                    self.palette_choose(palette.mode, &id, &query);
+                    close = true;
+                } else if palette.mode == PaletteMode::Rename {
+                    let query = palette.query.clone();
+                    self.perform_rename(&query);
                     close = true;
                 }
             }
         });
         if !close {
             self.palette = Some(palette);
+        } else {
+            // Without this the keyboard belongs to nobody once the palette
+            // disappears, and arrows/typing go nowhere.
+            ctx.memory_mut(|memory| memory.request_focus(editor_widget_id(self.active)));
+        }
+    }
+
+    /// Act on a palette selection. One entry point keeps the click and Enter
+    /// paths from drifting apart.
+    fn palette_choose(&mut self, mode: PaletteMode, id: &str, query: &str) {
+        match mode {
+            PaletteMode::Commands => self.run_command(id),
+            PaletteMode::Files => self.open_path(Path::new(id)),
+            PaletteMode::Language => self.set_language(id),
+            PaletteMode::GotoLine => {
+                let line: u32 = query.parse().unwrap_or(1);
+                self.goto_line(line);
+            }
+            PaletteMode::Symbols | PaletteMode::References => {
+                if let Some((uri, line, character)) = split_location(id) {
+                    self.goto_location(&uri, line, character);
+                }
+            }
+            PaletteMode::CodeActions => {
+                if let Ok(index) = id.parse::<usize>() {
+                    self.apply_code_action(index);
+                }
+            }
+            PaletteMode::Rename => self.perform_rename(query),
         }
     }
 
@@ -3912,12 +4816,29 @@ impl EditorApp {
     }
 
     fn goto_line(&mut self, line: u32) {
-        if let Some(doc) = self.open.get_mut(self.active) {
-            let target = Position::new(line.saturating_sub(1), 0);
-            doc.buffer
-                .set_cursors(CursorSet::single(Selection::cursor(target)));
-            self.status = format!("Moved to line {line}");
-        }
+        let Some(doc) = self.open.get(self.active) else {
+            return;
+        };
+        let caret = caret_of(&doc.text, line.saturating_sub(1), 0);
+        self.set_caret(caret);
+        self.status = format!("Moved to line {line}");
+    }
+
+    /// Move the editor caret and the status bar together.
+    fn set_caret(&mut self, caret: usize) {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let caret = caret.min(doc.text.chars().count());
+        let byte = doc
+            .text
+            .char_indices()
+            .nth(caret)
+            .map(|(offset, _)| offset)
+            .unwrap_or(doc.text.len());
+        self.caret_char = caret;
+        self.pending_caret = Some(caret);
+        self.cursor = doc.buffer.position_at(byte);
     }
 }
 
@@ -4096,6 +5017,7 @@ impl eframe::App for EditorApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         self.handle_shortcuts(ctx);
+        self.pump_language_servers(ctx);
         self.editor_keys(ctx);
         self.title_bar(ctx);
         self.status_bar(ctx);
@@ -4106,6 +5028,8 @@ impl eframe::App for EditorApp {
         self.breadcrumbs(ctx);
         self.editor(ctx);
         self.palette_window(ctx);
+        self.signature_popup(ctx);
+        self.hover_card(ctx);
         self.browser_window(ctx);
         self.refresh_completion(ctx);
         self.toast_window(ctx);
@@ -4203,6 +5127,235 @@ fn is_function_key(key: egui::Key) -> bool {
             | egui::Key::PageUp
             | egui::Key::PageDown
     )
+}
+
+/// A hover result shown until it is dismissed or times out.
+struct HoverCard {
+    text: String,
+    at: egui::Pos2,
+    expires: std::time::Instant,
+}
+
+fn lsp_problem(diagnostic: &ascode_lsp::Diagnostic) -> editing::Problem {
+    let length = diagnostic
+        .end_character
+        .saturating_sub(diagnostic.character)
+        .max(1);
+    editing::Problem {
+        line: diagnostic.line,
+        character: diagnostic.character,
+        message: match &diagnostic.source {
+            Some(source) if !source.is_empty() => format!("{} ({source})", diagnostic.message),
+            _ => diagnostic.message.clone(),
+        },
+        severity: match diagnostic.severity {
+            1 => editing::Severity::Error,
+            2 => editing::Severity::Warning,
+            _ => editing::Severity::Info,
+        },
+        length,
+    }
+}
+
+fn lsp_kind_label(kind: lsp::Kind) -> &'static str {
+    match kind {
+        lsp::Kind::Completion => "Completion",
+        lsp::Kind::Hover => "Hover",
+        lsp::Kind::Definition => "Definition",
+        lsp::Kind::References => "References",
+        lsp::Kind::Rename => "Rename",
+        lsp::Kind::Format => "Format",
+        lsp::Kind::Symbols => "Symbols",
+        lsp::Kind::CodeActions => "Code actions",
+        lsp::Kind::Signature => "Signature help",
+    }
+}
+
+/// LSP `CompletionItemKind` to the popup's own vocabulary.
+fn completion_kind(kind: u8) -> completion::Kind {
+    match kind {
+        3 | 2 | 4 | 23 => completion::Kind::Function,
+        7 | 8 | 13 | 22 | 25 => completion::Kind::Type,
+        9 | 19 => completion::Kind::Module,
+        11 | 12 | 16 | 20 | 21 => completion::Kind::Constant,
+        14 | 24 => completion::Kind::Keyword,
+        15 => completion::Kind::Snippet,
+        1 | 17 => completion::Kind::Text,
+        _ => completion::Kind::Variable,
+    }
+}
+
+/// Snippet syntax reduced to what plain insertion can do.
+fn snippet_to_plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'{') {
+            chars.next();
+            let mut body = String::new();
+            let mut depth = 1;
+            for next in chars.by_ref() {
+                match next {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                body.push(next);
+            }
+            // `${1:name}` keeps the placeholder text; `${1|a,b|}` keeps the first.
+            if let Some((_, rest)) = body.split_once(':') {
+                out.push_str(rest);
+            } else if let Some((_, rest)) = body.split_once('|') {
+                out.push_str(rest.split([',', '|']).next().unwrap_or(""));
+            }
+        } else {
+            while matches!(chars.peek(), Some(next) if next.is_ascii_digit()) {
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
+/// Hover text arrives as markdown; render the parts a code card needs
+/// (fenced code, headings, rules) without pulling in a markdown engine.
+fn hover_markdown(ui: &mut egui::Ui, text: &str, colors: chrome::Colors) {
+    let mut in_code = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            if !in_code {
+                ui.add_space(4.0);
+            }
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            ui.add_space(2.0);
+            ui.separator();
+            continue;
+        }
+        if in_code {
+            ui.label(
+                egui::RichText::new(line)
+                    .font(egui::FontId::monospace(11.5))
+                    .color(colors.text),
+            );
+            continue;
+        }
+        if let Some(heading) = trimmed.strip_prefix('#') {
+            let depth = heading.chars().take_while(|ch| *ch == '#').count();
+            ui.label(
+                egui::RichText::new(heading.trim_start_matches('#').trim())
+                    .size((15.0 - depth as f32).max(12.0))
+                    .strong()
+                    .color(colors.text),
+            );
+            continue;
+        }
+        if trimmed.is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        ui.label(egui::RichText::new(trimmed).size(12.0).color(colors.muted));
+    }
+}
+
+/// `uri:line:character` payloads used by the symbol and reference palettes.
+fn split_location(id: &str) -> Option<(String, u32, u32)> {
+    let (rest, character) = id.rsplit_once(':')?;
+    let (uri, line) = rest.rsplit_once(':')?;
+    Some((uri.to_string(), line.parse().ok()?, character.parse().ok()?))
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Zero-based line and character of a char offset.
+fn line_char_of(text: &str, caret: usize) -> (u32, u32) {
+    let mut line = 0;
+    let mut character = 0;
+    for (index, ch) in text.chars().enumerate() {
+        if index >= caret {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            character = 0;
+        } else {
+            character += 1;
+        }
+    }
+    (line, character)
+}
+
+/// Char offset of a zero-based line and character, clamped to the text.
+fn caret_of(text: &str, line: u32, character: u32) -> usize {
+    let mut current_line = 0;
+    let mut offset = 0;
+    for (index, ch) in text.chars().enumerate() {
+        if current_line == line {
+            break;
+        }
+        if ch == '\n' {
+            current_line += 1;
+            offset = index + 1;
+        }
+    }
+    if current_line < line {
+        return text.chars().count();
+    }
+    let remaining = text.chars().count().saturating_sub(offset);
+    offset + (character as usize).min(remaining)
+}
+
+/// Apply LSP edits (which are in terms of the original text) to a document.
+fn apply_text_edits(text: &str, edits: &[ascode_lsp::TextEdit]) -> String {
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut ordered: Vec<&ascode_lsp::TextEdit> = edits.iter().collect();
+    ordered.sort_by_key(|edit| (edit.range.start.line, edit.range.start.character));
+    ordered.reverse();
+    for edit in ordered {
+        let start = caret_of(text, edit.range.start.line, edit.range.start.character);
+        let end = caret_of(text, edit.range.end.line, edit.range.end.character);
+        if start > end || end > chars.len() {
+            continue;
+        }
+        chars.splice(start..end, edit.new_text.chars());
+    }
+    chars.into_iter().collect()
+}
+
+fn flatten_symbols(
+    symbols: &[ascode_lsp::DocumentSymbol],
+    depth: usize,
+    out: &mut Vec<(String, u32, u32)>,
+) {
+    for symbol in symbols {
+        let indent = "  ".repeat(depth);
+        let detail = symbol
+            .detail
+            .as_deref()
+            .filter(|detail| !detail.is_empty())
+            .map(|detail| format!("  {detail}"))
+            .unwrap_or_default();
+        out.push((
+            format!("{indent}{}{detail}", symbol.name),
+            symbol.selection.start.line,
+            symbol.selection.start.character,
+        ));
+        flatten_symbols(&symbol.children, depth + 1, out);
+    }
 }
 
 fn key_name(key: egui::Key) -> String {
@@ -4352,6 +5505,110 @@ mod tests {
             .map(|(b, _)| b)
             .unwrap_or(doc.text.len());
         assert_eq!(doc.buffer.position_at(byte), Position::new(0, 3));
+    }
+
+    #[test]
+    fn text_edits_apply_in_original_coordinates() {
+        let text = "    let total=add(1,2);\n";
+        let edits = vec![
+            ascode_lsp::TextEdit {
+                range: ascode_lsp::Range {
+                    start: ascode_lsp::Position {
+                        line: 0,
+                        character: 13,
+                    },
+                    end: ascode_lsp::Position {
+                        line: 0,
+                        character: 14,
+                    },
+                },
+                new_text: " = ".into(),
+            },
+            ascode_lsp::TextEdit {
+                range: ascode_lsp::Range {
+                    start: ascode_lsp::Position {
+                        line: 0,
+                        character: 20,
+                    },
+                    end: ascode_lsp::Position {
+                        line: 0,
+                        character: 20,
+                    },
+                },
+                new_text: " ".into(),
+            },
+        ];
+        assert_eq!(
+            apply_text_edits(text, &edits),
+            "    let total = add(1, 2);\n"
+        );
+    }
+
+    #[test]
+    fn rename_edits_touch_only_their_ranges() {
+        let text = "fn main() {\n    let total=add(1,2);\n    println!(\"{}\", total);\n}\n";
+        let edits = vec![
+            ascode_lsp::TextEdit {
+                range: ascode_lsp::Range {
+                    start: ascode_lsp::Position {
+                        line: 1,
+                        character: 8,
+                    },
+                    end: ascode_lsp::Position {
+                        line: 1,
+                        character: 13,
+                    },
+                },
+                new_text: "sum".into(),
+            },
+            ascode_lsp::TextEdit {
+                range: ascode_lsp::Range {
+                    start: ascode_lsp::Position {
+                        line: 2,
+                        character: 19,
+                    },
+                    end: ascode_lsp::Position {
+                        line: 2,
+                        character: 24,
+                    },
+                },
+                new_text: "sum".into(),
+            },
+        ];
+        assert_eq!(
+            apply_text_edits(text, &edits),
+            "fn main() {\n    let sum=add(1,2);\n    println!(\"{}\", sum);\n}\n"
+        );
+    }
+
+    #[test]
+    fn text_edits_survive_multibyte_text() {
+        let text = "// héllo wörld\nlet x = 1;\n";
+        let edits = vec![ascode_lsp::TextEdit {
+            range: ascode_lsp::Range {
+                start: ascode_lsp::Position {
+                    line: 0,
+                    character: 3,
+                },
+                end: ascode_lsp::Position {
+                    line: 0,
+                    character: 8,
+                },
+            },
+            new_text: "HELLO".into(),
+        }];
+        assert_eq!(
+            apply_text_edits(text, &edits),
+            "// HELLO wörld\nlet x = 1;\n"
+        );
+    }
+
+    #[test]
+    fn caret_clamps_past_line_end() {
+        let text = "ab\ncd\n";
+        assert_eq!(caret_of(text, 1, 0), 3);
+        assert_eq!(caret_of(text, 1, 1), 4);
+        assert_eq!(caret_of(text, 99, 0), text.chars().count());
     }
 
     #[test]

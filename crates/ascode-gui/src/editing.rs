@@ -8,6 +8,7 @@ use ascode_syntax::{TokenKind, TokenizedLine};
 pub enum Severity {
     Error,
     Warning,
+    Info,
 }
 
 impl Severity {
@@ -15,6 +16,7 @@ impl Severity {
         match self {
             Severity::Error => "Error",
             Severity::Warning => "Warning",
+            Severity::Info => "Info",
         }
     }
 }

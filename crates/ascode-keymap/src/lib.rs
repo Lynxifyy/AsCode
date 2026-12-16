@@ -503,12 +503,28 @@ impl Keymap {
             ("ctrl+b", "workbench.action.toggleSidebarVisibility", None),
             ("ctrl+`", "workbench.action.terminal.toggleTerminal", None),
             ("f2", "editor.action.rename", Some("editorFocus")),
+            ("f12", "editor.action.revealDefinition", Some("editorFocus")),
+            (
+                "shift+f12",
+                "editor.action.revealReferences",
+                Some("editorFocus"),
+            ),
+            (
+                "ctrl+shift+o",
+                "workbench.action.gotoSymbol",
+                Some("editorFocus"),
+            ),
             (
                 "shift+alt+f",
                 "editor.action.formatDocument",
                 Some("editorFocus"),
             ),
             ("ctrl+g", "workbench.action.gotoLine", Some("editorFocus")),
+            ("ctrl+shift+e", "workbench.view.explorer", None),
+            ("ctrl+shift+f", "workbench.view.search", None),
+            ("ctrl+shift+g", "workbench.view.scm", None),
+            ("ctrl+shift+d", "workbench.view.run", None),
+            ("ctrl+shift+x", "workbench.view.extensions", None),
             (
                 "escape",
                 "workbench.action.closeQuickOpen",

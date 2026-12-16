@@ -186,7 +186,9 @@ dependencies = [
  "ascode-commands",
  "ascode-config",
  "ascode-keymap",
+ "ascode-lsp",
  "ascode-platform",
+ "ascode-scm",
  "ascode-syntax",
  "ascode-terminal",
  "ascode-text",
@@ -213,6 +215,10 @@ dependencies = [
 
 [[package]]
 name = "ascode-platform"
+version = "0.2.1"
+
+[[package]]
+name = "ascode-scm"
 version = "0.2.1"
 
 [[package]]

@@ -24,6 +24,8 @@ ascode-commands = { path = "../ascode-commands" }
 ascode-workspace = { path = "../ascode-workspace" }
 ascode-platform = { path = "../ascode-platform" }
 ascode-terminal = { path = "../ascode-terminal" }
+ascode-scm = { path = "../ascode-scm" }
+ascode-lsp = { path = "../ascode-lsp" }
 ascode-ui = { path = "../ascode-ui" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

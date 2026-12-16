@@ -1,0 +1,374 @@
+//! Git source control: status, diffs, commits, branches and stashes.
+//!
+//! Everything goes through the `git` binary. Linking libgit2 would put a C
+//! library between the editor and every status refresh, and it would have to be
+//! cross-compiled into the APK; shelling out to the user's own git keeps the
+//! binary small and gives exactly the behaviour they already know.
+
+mod blame;
+mod diff;
+mod status;
+
+pub use blame::BlameLine;
+pub use diff::{Diff, DiffLine, DiffLineKind, FileDiff, Hunk};
+pub use status::{ChangeKind, FileChange, Status};
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug)]
+pub enum GitError {
+    NotARepo,
+    Io(std::io::Error),
+    Failed {
+        command: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+    Parse(String),
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GitError::NotARepo => write!(f, "not a git repository"),
+            GitError::Io(e) => write!(f, "git failed to start: {e}"),
+            GitError::Failed {
+                command,
+                code,
+                stderr,
+            } => {
+                let detail = stderr.trim();
+                match code {
+                    Some(code) if !detail.is_empty() => {
+                        write!(f, "`{command}` exited {code}: {detail}")
+                    }
+                    Some(code) => write!(f, "`{command}` exited {code}"),
+                    None => write!(f, "`{command}` was killed: {detail}"),
+                }
+            }
+            GitError::Parse(m) => write!(f, "unexpected git output: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for GitError {}
+
+impl From<std::io::Error> for GitError {
+    fn from(e: std::io::Error) -> Self {
+        GitError::Io(e)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub head: String,
+    pub upstream: Option<String>,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub hash: String,
+    pub author: String,
+    pub time: i64,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stash {
+    pub name: String,
+    pub message: String,
+}
+
+/// A repository on disk. Cheap to clone; every call runs git.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    root: PathBuf,
+}
+
+impl Repo {
+    /// Walk up from `start` looking for a work tree.
+    pub fn discover(start: &Path) -> Option<Repo> {
+        let out = Command::new("git")
+            .args(["-c", "core.quotepath=false", "rev-parse", "--show-toplevel"])
+            .current_dir(start)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if root.is_empty() {
+            return None;
+        }
+        Some(Repo {
+            root: PathBuf::from(root),
+        })
+    }
+
+    pub fn open(root: &Path) -> Repo {
+        Repo {
+            root: root.to_path_buf(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path relative to the work tree, for display and pathspecs.
+    pub fn relative(&self, path: &Path) -> Option<String> {
+        let path = path.canonicalize().ok()?;
+        let root = self.root.canonicalize().ok()?;
+        let rel = path.strip_prefix(&root).ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            .current_dir(&self.root)
+            .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PAGER", "cat")
+            .env("LC_ALL", "C");
+        command
+    }
+
+    fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        let out = self.command(args).output()?;
+        if !out.status.success() {
+            return Err(GitError::Failed {
+                command: format!("git {}", args.join(" ")),
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            });
+        }
+        Ok(out.stdout)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String, GitError> {
+        Ok(String::from_utf8_lossy(&self.git_bytes(args)?).to_string())
+    }
+
+    /// Run a git command and return its trimmed first line.
+    fn git_line(&self, args: &[&str]) -> Result<String, GitError> {
+        Ok(self.git(args)?.lines().next().unwrap_or("").to_string())
+    }
+
+    pub fn status(&self) -> Result<Status, GitError> {
+        let bytes = self.git_bytes(&[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "-z",
+        ])?;
+        Ok(status::parse(&bytes))
+    }
+
+    pub fn current_branch(&self) -> Result<String, GitError> {
+        let name = self.git_line(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+        Ok(if name == "HEAD" {
+            "detached".to_string()
+        } else {
+            name
+        })
+    }
+
+    pub fn branches(&self) -> Result<Vec<Branch>, GitError> {
+        let out = self.git(&[
+            "for-each-ref",
+            "--format=%(refname:short)%00%(objectname:short)%00%(upstream:short)%00%(HEAD)",
+            "refs/heads",
+        ])?;
+        let mut branches = Vec::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split('\0');
+            let name = parts.next().unwrap_or("").to_string();
+            let head = parts.next().unwrap_or("").to_string();
+            let upstream = parts.next().unwrap_or("");
+            let marker = parts.next().unwrap_or("");
+            branches.push(Branch {
+                name,
+                head,
+                upstream: if upstream.is_empty() {
+                    None
+                } else {
+                    Some(upstream.to_string())
+                },
+                current: marker.trim() == "*",
+            });
+        }
+        branches.sort_by(|a, b| b.current.cmp(&a.current).then(a.name.cmp(&b.name)));
+        Ok(branches)
+    }
+
+    pub fn checkout(&self, name: &str) -> Result<(), GitError> {
+        self.git(&["checkout", name])?;
+        Ok(())
+    }
+
+    pub fn create_branch(&self, name: &str) -> Result<(), GitError> {
+        self.git(&["checkout", "-b", name])?;
+        Ok(())
+    }
+
+    pub fn log(&self, limit: usize) -> Result<Vec<Commit>, GitError> {
+        let count = format!("-n{}", limit.max(1));
+        let out = self.git(&["log", &count, "--format=%h%x00%an%x00%at%x00%s"])?;
+        let mut commits = Vec::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split('\0');
+            commits.push(Commit {
+                hash: parts.next().unwrap_or("").to_string(),
+                author: parts.next().unwrap_or("").to_string(),
+                time: parts.next().unwrap_or("0").parse().unwrap_or(0),
+                subject: parts.next().unwrap_or("").to_string(),
+            });
+        }
+        Ok(commits)
+    }
+
+    pub fn diff(&self, path: Option<&str>, staged: bool) -> Result<Diff, GitError> {
+        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-U3"];
+        if staged {
+            args.push("--cached");
+        }
+        if let Some(path) = path {
+            args.push("--");
+            args.push(path);
+        }
+        let text = self.git(&args)?;
+        Ok(diff::parse(&text))
+    }
+
+    /// Diff of a commit against its parent, optionally limited to one path.
+    pub fn show(&self, rev: &str, path: Option<&str>) -> Result<Diff, GitError> {
+        let mut args = vec![
+            "show",
+            "--format=",
+            "--no-color",
+            "--no-ext-diff",
+            "-U3",
+            rev,
+        ];
+        if let Some(path) = path {
+            args.push("--");
+            args.push(path);
+        }
+        let text = self.git(&args)?;
+        Ok(diff::parse(&text))
+    }
+
+    pub fn stage(&self, paths: &[String]) -> Result<(), GitError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["add", "--"];
+        args.extend(paths.iter().map(|p| p.as_str()));
+        self.git(&args)?;
+        Ok(())
+    }
+
+    pub fn unstage(&self, paths: &[String]) -> Result<(), GitError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["restore", "--staged", "--"];
+        args.extend(paths.iter().map(|p| p.as_str()));
+        self.git(&args)?;
+        Ok(())
+    }
+
+    /// Throw away work tree changes. Untracked files are deleted.
+    pub fn discard(&self, tracked: &[String], untracked: &[String]) -> Result<(), GitError> {
+        if !tracked.is_empty() {
+            let mut args = vec!["restore", "--"];
+            args.extend(tracked.iter().map(|p| p.as_str()));
+            self.git(&args)?;
+        }
+        if !untracked.is_empty() {
+            let mut args = vec!["clean", "-f", "--"];
+            args.extend(untracked.iter().map(|p| p.as_str()));
+            self.git(&args)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit(&self, message: &str, amend: bool) -> Result<String, GitError> {
+        if message.trim().is_empty() {
+            return Err(GitError::Parse("empty commit message".into()));
+        }
+        let mut args = vec!["commit", "-m", message];
+        if amend {
+            args.push("--amend");
+        }
+        self.git(&args)?;
+        self.git_line(&["rev-parse", "--short", "HEAD"])
+    }
+
+    pub fn stash_push(&self, message: Option<&str>) -> Result<(), GitError> {
+        let mut args = vec!["stash", "push", "--include-untracked"];
+        if let Some(message) = message {
+            args.push("-m");
+            args.push(message);
+        }
+        self.git(&args)?;
+        Ok(())
+    }
+
+    pub fn stash_list(&self) -> Result<Vec<Stash>, GitError> {
+        let out = self.git(&["stash", "list", "--format=%gd%x00%s"])?;
+        let mut stashes = Vec::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            let mut parts = line.split('\0');
+            stashes.push(Stash {
+                name: parts.next().unwrap_or("").to_string(),
+                message: parts.next().unwrap_or("").to_string(),
+            });
+        }
+        Ok(stashes)
+    }
+
+    pub fn stash_pop(&self, index: usize) -> Result<(), GitError> {
+        let reference = format!("stash@{{{index}}}");
+        self.git(&["stash", "pop", &reference])?;
+        Ok(())
+    }
+
+    pub fn blame(&self, path: &str) -> Result<Vec<BlameLine>, GitError> {
+        let out = self.git(&["blame", "--line-porcelain", "--", path])?;
+        Ok(blame::parse(&out))
+    }
+
+    /// `(ahead, behind)` relative to the upstream, when one is configured.
+    pub fn ahead_behind(&self) -> Option<(u32, u32)> {
+        let out = self
+            .git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+            .ok()?;
+        let mut parts = out.split_whitespace();
+        let ahead = parts.next()?.parse().ok()?;
+        let behind = parts.next()?.parse().ok()?;
+        Some((ahead, behind))
+    }
+
+    /// The files a commit touched, for the timeline list.
+    pub fn commit_files(&self, rev: &str) -> Result<Vec<String>, GitError> {
+        let out = self.git(&["show", "--name-only", "--format=", rev])?;
+        Ok(out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.to_string())
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests;

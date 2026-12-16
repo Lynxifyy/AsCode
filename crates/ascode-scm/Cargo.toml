@@ -1,0 +1,9 @@
+[package]
+name = "ascode-scm"
+description = "Git source control for AsCode: status, diffs, commits, branches, stashes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
