@@ -39,6 +39,13 @@ pub struct DiffTab {
     pub diff: Diff,
 }
 
+/// A discard waiting for the user to confirm it.
+pub struct PendingDiscard {
+    pub tracked: Vec<String>,
+    pub untracked: Vec<String>,
+    pub label: String,
+}
+
 pub struct ScmState {
     pub repo: Option<Repo>,
     pub status: Status,
@@ -49,6 +56,7 @@ pub struct ScmState {
     pub amend: bool,
     pub error: Option<String>,
     pub new_branch: Option<String>,
+    pub confirm_discard: Option<PendingDiscard>,
     last_refresh: Option<std::time::Instant>,
 }
 
@@ -65,6 +73,7 @@ impl ScmState {
             amend: false,
             error: None,
             new_branch: None,
+            confirm_discard: None,
             last_refresh: None,
         };
         state.refresh();
@@ -345,6 +354,40 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
         });
     });
 
+    if let Some(pending) = state.confirm_discard.as_ref() {
+        let mut decide = None;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(format!("Discard changes in {}?", pending.label))
+                    .size(12.0)
+                    .color(colors.text),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            if ui
+                .button(egui::RichText::new("Discard").color(colors.text))
+                .clicked()
+            {
+                decide = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                decide = Some(false);
+            }
+        });
+        if let Some(true) = decide {
+            action = Some(Action::Discard {
+                tracked: pending.tracked.clone(),
+                untracked: pending.untracked.clone(),
+            });
+        }
+        if decide.is_some() {
+            state.confirm_discard = None;
+        }
+    }
+
     if let Some(error) = &state.error {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -416,9 +459,10 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
                         match id {
                             "stage" => action = Some(Action::Stage(vec![change.path.clone()])),
                             "discard" => {
-                                action = Some(Action::Discard {
+                                state.confirm_discard = Some(PendingDiscard {
                                     tracked: vec![change.path.clone()],
                                     untracked: Vec::new(),
+                                    label: change.path.clone(),
                                 })
                             }
                             _ => {
@@ -441,9 +485,10 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
                         match id {
                             "stage" => action = Some(Action::Stage(vec![change.path.clone()])),
                             "discard" => {
-                                action = Some(Action::Discard {
+                                state.confirm_discard = Some(PendingDiscard {
                                     tracked: Vec::new(),
                                     untracked: vec![change.path.clone()],
+                                    label: change.path.clone(),
                                 })
                             }
                             _ => action = Some(Action::OpenFile(change.path.clone())),
