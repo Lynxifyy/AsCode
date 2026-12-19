@@ -59,6 +59,7 @@ pub enum Kind {
     Rename,
     Format,
     Symbols,
+    WorkspaceSymbols,
     CodeActions,
     Signature,
 }
@@ -694,6 +695,9 @@ fn run_server(
                         }
                         Kind::Format => client.formatting(&uri, 4, true),
                         Kind::Symbols => client.document_symbols(&uri),
+                        Kind::WorkspaceSymbols => {
+                            client.workspace_symbols(text.as_deref().unwrap_or(""))
+                        }
                         Kind::CodeActions => {
                             let (line, character, end_line, end_character) =
                                 range.unwrap_or((line, character, line, character));

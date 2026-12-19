@@ -443,6 +443,7 @@ impl Keymap {
             ("ctrl+p", "workbench.action.quickOpen", None),
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("ctrl+shift+f", "workbench.action.findInFiles", None),
+            ("ctrl+t", "workbench.action.showAllSymbols", None),
             ("ctrl+f", "actions.find", Some("editorFocus")),
             (
                 "ctrl+space",

@@ -80,6 +80,7 @@ enum PaletteMode {
     GotoLine,
     Language,
     Symbols,
+    WorkspaceSymbols,
     References,
     CodeActions,
     Rename,
@@ -872,6 +873,9 @@ pub struct EditorApp {
     caret_char: usize,
     caret_screen: Option<egui::Rect>,
     pending_caret: Option<usize>,
+    /// Query the last `workspace/symbol` request carried, so the palette does
+    /// not ask the same question twice.
+    symbol_query: Option<String>,
     pending_accept: Option<usize>,
     text_changed: bool,
     problems: Vec<editing::Problem>,
@@ -1141,6 +1145,7 @@ impl EditorApp {
             caret_char: 0,
             caret_screen: None,
             pending_caret: None,
+            symbol_query: None,
             pending_accept: None,
             text_changed: false,
             problems: Vec::new(),
@@ -1495,6 +1500,7 @@ impl EditorApp {
             }
             "editor.action.formatDocument" => self.request_format(),
             "workbench.action.gotoSymbol" => self.request_symbols(),
+            "workbench.action.showAllSymbols" => self.request_workspace_symbols(),
             "editor.action.quickFix" => self.request_code_actions(),
             "editor.action.showHover" => self.request_hover(),
             "workbench.view.explorer" => self.menu_action("view.explorer"),
@@ -1791,6 +1797,7 @@ impl EditorApp {
                 .map(|theme| (theme.name.clone(), theme.name))
                 .collect(),
             PaletteMode::Symbols
+            | PaletteMode::WorkspaceSymbols
             | PaletteMode::References
             | PaletteMode::CodeActions
             | PaletteMode::Rename => Vec::new(),
@@ -2201,6 +2208,11 @@ impl EditorApp {
         ui.menu_button("Go", |ui| {
             for (label, shortcut, id) in [
                 ("Go to File...", "Ctrl+P", "workbench.action.quickOpen"),
+                (
+                    "Go to Symbol in Workspace...",
+                    "Ctrl+T",
+                    "workbench.action.showAllSymbols",
+                ),
                 (
                     "Go to Line/Column...",
                     "Ctrl+G",
@@ -5790,6 +5802,28 @@ impl EditorApp {
                     selected: 0,
                 });
             }
+            lsp::Kind::WorkspaceSymbols => {
+                let symbols = ascode_lsp::parse_workspace_symbols(&result);
+                if let Some(palette) = self.palette.as_mut() {
+                    if palette.mode == PaletteMode::WorkspaceSymbols {
+                        palette.items = symbols
+                            .into_iter()
+                            .map(|symbol| {
+                                let label = if symbol.container.is_empty() {
+                                    symbol.name.clone()
+                                } else {
+                                    format!("{}  {}", symbol.name, symbol.container)
+                                };
+                                (
+                                    format!("{}:{}:{}", symbol.uri, symbol.line, symbol.character),
+                                    label,
+                                )
+                            })
+                            .collect();
+                        palette.selected = 0;
+                    }
+                }
+            }
             lsp::Kind::Rename => {
                 let edit = ascode_lsp::parse_workspace_edit(&result);
                 let files = self.apply_workspace_edit(&edit);
@@ -6057,6 +6091,41 @@ impl EditorApp {
             )
             .is_none()
         {
+            self.notify(format!("{language}: no language server is running"));
+        }
+    }
+
+    /// Open the workspace symbol palette and ask the server for everything it
+    /// knows; the query is re-sent as the user types.
+    fn request_workspace_symbols(&mut self) {
+        self.open_palette(PaletteMode::WorkspaceSymbols);
+        self.symbol_query = None;
+        self.send_symbol_query(String::new());
+    }
+
+    fn send_symbol_query(&mut self, query: String) {
+        let Some((language, path, line, character)) = self.caret_context() else {
+            self.notify("Open a file before searching the workspace");
+            return;
+        };
+        if self.symbol_query.as_deref() == Some(query.as_str()) {
+            return;
+        }
+        let sent = self
+            .lsp
+            .request(
+                &language,
+                lsp::Kind::WorkspaceSymbols,
+                &path,
+                line,
+                character,
+                Some(query.clone()),
+                None,
+            )
+            .is_some();
+        if sent {
+            self.symbol_query = Some(query);
+        } else {
             self.notify(format!("{language}: no language server is running"));
         }
     }
@@ -6612,6 +6681,7 @@ impl EditorApp {
             PaletteMode::GotoLine => "Go to Line",
             PaletteMode::Language => "Change Language Mode",
             PaletteMode::Symbols => "Go to Symbol in File",
+            PaletteMode::WorkspaceSymbols => "Go to Symbol in Workspace",
             PaletteMode::References => "References",
             PaletteMode::CodeActions => "Code Actions",
             PaletteMode::Rename => "Rename Symbol",
@@ -6624,7 +6694,11 @@ impl EditorApp {
         .show(ctx, |ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut palette.query)
-                    .hint_text("Type to filter")
+                    .hint_text(if palette.mode == PaletteMode::WorkspaceSymbols {
+                        "Type to search symbols across the workspace"
+                    } else {
+                        "Type to filter"
+                    })
                     .desired_width(f32::INFINITY),
             );
             response.request_focus();
@@ -6636,7 +6710,10 @@ impl EditorApp {
                 .items
                 .iter()
                 .filter(|(id, label)| {
-                    query.is_empty()
+                    // The server already ranked and filtered these; re-filtering
+                    // here would drop the matches it found semantically.
+                    palette.mode == PaletteMode::WorkspaceSymbols
+                        || query.is_empty()
                         || label.to_lowercase().contains(&query)
                         || id.to_lowercase().contains(&query)
                 })
@@ -6644,6 +6721,9 @@ impl EditorApp {
                 .collect();
             if response.changed() {
                 palette.selected = 0;
+                if palette.mode == PaletteMode::WorkspaceSymbols {
+                    self.send_symbol_query(palette.query.clone());
+                }
             }
             let last = matches.len().saturating_sub(1);
             if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
@@ -6742,7 +6822,7 @@ impl EditorApp {
                 let line: u32 = query.parse().unwrap_or(1);
                 self.goto_line(line);
             }
-            PaletteMode::Symbols | PaletteMode::References => {
+            PaletteMode::Symbols | PaletteMode::WorkspaceSymbols | PaletteMode::References => {
                 if let Some((uri, line, character)) = split_location(id) {
                     self.goto_location(&uri, line, character);
                 }
@@ -7250,6 +7330,7 @@ fn lsp_kind_label(kind: lsp::Kind) -> &'static str {
         lsp::Kind::Rename => "Rename",
         lsp::Kind::Format => "Format",
         lsp::Kind::Symbols => "Symbols",
+        lsp::Kind::WorkspaceSymbols => "Workspace symbols",
         lsp::Kind::CodeActions => "Code actions",
         lsp::Kind::Signature => "Signature help",
     }

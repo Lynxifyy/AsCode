@@ -12,9 +12,9 @@ mod types;
 
 pub use types::{
     parse_code_actions, parse_completion, parse_hover, parse_locations, parse_signature_help,
-    parse_symbols, parse_text_edits, parse_workspace_edit, CodeAction, CompletionItem,
-    DocumentSymbol, Hover, Location, ParameterInfo, Position, Range, Signature, SignatureHelp,
-    TextEdit, WorkspaceEdit,
+    parse_symbols, parse_text_edits, parse_workspace_edit, parse_workspace_symbols, CodeAction,
+    CompletionItem, DocumentSymbol, Hover, Location, ParameterInfo, Position, Range, Signature,
+    SignatureHelp, TextEdit, WorkspaceEdit, WorkspaceSymbol,
 };
 
 #[derive(Debug)]
@@ -713,6 +713,10 @@ impl<T: Transport> Client<T> {
             "textDocument/documentSymbol",
             json!({ "textDocument": { "uri": uri } }),
         )
+    }
+
+    pub fn workspace_symbols(&mut self, query: &str) -> Result<i64, LspError> {
+        self.send_request("workspace/symbol", json!({ "query": query }))
     }
 
     pub fn formatting(

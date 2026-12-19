@@ -327,6 +327,62 @@ pub fn parse_symbols(result: &Value) -> Vec<DocumentSymbol> {
     symbols
 }
 
+/// One hit of a `workspace/symbol` search: a name, where it lives and which
+/// container (module, crate, type) it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSymbol {
+    pub name: String,
+    pub container: String,
+    pub uri: String,
+    pub line: u32,
+    pub character: u32,
+}
+
+/// `workspace/symbol` replies carry `SymbolInformation` (a `location` with a
+/// range) or `WorkspaceSymbol` (a `location` that is only a URI reference).
+pub fn parse_workspace_symbols(result: &Value) -> Vec<WorkspaceSymbol> {
+    let items = match result.as_array() {
+        Some(items) => items,
+        None => return Vec::new(),
+    };
+    let symbols: Vec<WorkspaceSymbol> = items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?;
+            if name.is_empty() {
+                return None;
+            }
+            let location = item.get("location")?;
+            let uri = location
+                .get("uri")
+                .or_else(|| location.get("targetUri"))
+                .and_then(Value::as_str)?;
+            let start = location
+                .get("range")
+                .or_else(|| location.get("targetSelectionRange"))
+                .and_then(|r| r.get("start"));
+            Some(WorkspaceSymbol {
+                name: name.to_string(),
+                container: item
+                    .get("containerName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                uri: uri.to_string(),
+                line: start
+                    .and_then(|s| s.get("line"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
+                character: start
+                    .and_then(|s| s.get("character"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
+            })
+        })
+        .collect();
+    symbols
+}
+
 pub fn parse_code_actions(result: &Value) -> Vec<CodeAction> {
     let items = match result.as_array() {
         Some(items) => items,
@@ -430,6 +486,34 @@ fn label_from_offsets(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn workspace_symbols_read_both_location_shapes() {
+        let reply = json!([
+            {
+                "name": "spawn",
+                "kind": 12,
+                "containerName": "process",
+                "location": {
+                    "uri": "file:///src/process.rs",
+                    "range": {"start": {"line": 12, "character": 3}, "end": {"line": 12, "character": 8}}
+                }
+            },
+            {"name": "Client", "location": {"uri": "file:///src/client.rs"}},
+            {"name": "", "location": {"uri": "file:///src/empty.rs"}},
+            {"name": "no_location"}
+        ]);
+        let symbols = parse_workspace_symbols(&reply);
+        assert_eq!(symbols.len(), 2);
+        assert_eq!(symbols[0].name, "spawn");
+        assert_eq!(symbols[0].container, "process");
+        assert_eq!(symbols[0].uri, "file:///src/process.rs");
+        assert_eq!((symbols[0].line, symbols[0].character), (12, 3));
+        assert_eq!(symbols[1].name, "Client");
+        assert_eq!(symbols[1].uri, "file:///src/client.rs");
+        assert_eq!((symbols[1].line, symbols[1].character), (0, 0));
+        assert!(parse_workspace_symbols(&json!(null)).is_empty());
+    }
 
     #[test]
     fn completion_accepts_both_list_shapes() {
