@@ -208,6 +208,50 @@ pub fn type_into(
     Typing { text, caret }
 }
 
+/// Indent (`delta` +1) or outdent (`-1`) the line holding `caret`.
+pub fn indent_line(
+    text: &str,
+    caret: usize,
+    delta: i32,
+    tab_size: u32,
+    use_spaces: bool,
+) -> Typing {
+    let chars: Vec<char> = text.chars().collect();
+    let caret = caret.min(chars.len());
+    let line_start = chars[..caret]
+        .iter()
+        .rposition(|c| *c == '\n')
+        .map(|at| at + 1)
+        .unwrap_or(0);
+    let mut new = String::with_capacity(text.len() + 8);
+    if delta >= 0 {
+        let unit = indent_unit(tab_size, use_spaces);
+        new.extend(chars[..line_start].iter());
+        new.push_str(&unit);
+        new.extend(chars[line_start..].iter());
+        return Typing {
+            text: new,
+            caret: caret + unit.chars().count(),
+        };
+    }
+    // Outdent: drop one tab, or as many spaces as one indent level.
+    let mut removed = 0;
+    if chars.get(line_start) == Some(&'\t') {
+        removed = 1;
+    } else {
+        let limit = tab_size.max(1) as usize;
+        while removed < limit && chars.get(line_start + removed) == Some(&' ') {
+            removed += 1;
+        }
+    }
+    new.extend(chars[..line_start].iter());
+    new.extend(chars[line_start + removed..].iter());
+    Typing {
+        text: new,
+        caret: caret.saturating_sub(removed).max(line_start),
+    }
+}
+
 /// Whether typing `open` at `caret` should insert the pair.
 ///
 /// Quotes are only closed in front of whitespace, a closer or the end of the
@@ -663,6 +707,24 @@ mod tests {
         let typed = type_into("don", 3, &['\''], false, 4, true);
         assert_eq!(typed.text, "don'");
         assert_eq!(typed.caret, 4);
+    }
+
+    #[test]
+    fn tab_indents_with_spaces_and_shift_tab_outdents() {
+        let typed = indent_line("let x = 1;", 0, 1, 4, true);
+        assert_eq!(typed.text, "    let x = 1;");
+        assert_eq!(typed.caret, 4);
+        let back = indent_line(&typed.text, typed.caret, -1, 4, true);
+        assert_eq!(back.text, "let x = 1;");
+        assert_eq!(back.caret, 0);
+    }
+
+    #[test]
+    fn tab_uses_a_real_tab_when_spaces_are_off() {
+        let typed = indent_line("x", 0, 1, 4, false);
+        assert_eq!(typed.text, "\tx");
+        assert_eq!(typed.caret, 1);
+        assert_eq!(indent_line(&typed.text, 1, -1, 4, false).text, "x");
     }
 
     #[test]

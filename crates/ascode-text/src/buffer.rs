@@ -392,19 +392,40 @@ impl TextBuffer {
         self.undo.set_group_open(coalesce_typing);
     }
 
-    /// Merge a one-character insert into the previous transaction so typing
-    /// produces a single undo step, as editors do.
+    /// Merge a keystroke into the previous transaction so a run of typing or
+    /// backspacing produces a single undo step, as editors do.
     fn try_coalesce(&mut self, edits: &[AppliedEdit]) -> bool {
         let [edit] = edits else { return false };
-        if edit.inserted.is_empty() || edit.inserted.contains('\n') {
-            return false;
-        }
         let Some(last) = self.undo.last_mut() else {
             return false;
         };
         let [prev] = last.edits.as_mut_slice() else {
             return false;
         };
+        if edit.inserted.is_empty() {
+            if edit.removed.is_empty() || edit.removed.contains('\n') {
+                return false;
+            }
+            if !prev.inserted.is_empty() || prev.removed.is_empty() || prev.removed.contains('\n')
+            {
+                return false;
+            }
+            if edit.start + edit.removed.len() == prev.start {
+                // Backspace: the next removal sits just before the last one.
+                prev.start = edit.start;
+                prev.removed.insert_str(0, &edit.removed);
+                return true;
+            }
+            if edit.start == prev.start {
+                // Forward delete: the next removal sits just after.
+                prev.removed.push_str(&edit.removed);
+                return true;
+            }
+            return false;
+        }
+        if edit.inserted.contains('\n') {
+            return false;
+        }
         if prev.inserted.is_empty()
             || prev.inserted.contains('\n')
             || prev.start + prev.inserted.len() != edit.start
@@ -661,6 +682,24 @@ mod tests {
         assert_eq!(buf.undo_len(), 2);
         buf.undo().unwrap();
         assert_eq!(buf.text(), "ab");
+    }
+
+    #[test]
+    fn backspacing_coalesces_into_one_undo_step() {
+        let mut buf = TextBuffer::new("");
+        for ch in "abc".chars() {
+            let at = buf.position_at(buf.len_bytes());
+            buf.replace_typing(Range::new(at, at), &ch.to_string());
+        }
+        for _ in 0..3 {
+            let at = buf.position_at(buf.len_bytes());
+            let from = buf.position_at(buf.len_bytes().saturating_sub(1));
+            buf.replace_typing(Range::new(from, at), "");
+        }
+        assert_eq!(buf.text(), "");
+        assert_eq!(buf.undo_len(), 2);
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "abc");
     }
 
     #[test]

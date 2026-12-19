@@ -5171,11 +5171,27 @@ impl EditorApp {
         }
 
         let mut enter = false;
+        let mut indent = 0;
         let mut typed: Vec<char> = Vec::new();
         ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
                 enter = true;
             }
+            // egui's text edit inserts a literal tab; editors insert the
+            // configured indent instead, and Shift+Tab takes one back. The
+            // event is matched by hand because `consume_key` ignores Shift.
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    indent = if modifiers.shift { -1 } else { 1 };
+                    false
+                }
+                _ => true,
+            });
             input.events.retain(|event| match event {
                 egui::Event::Text(text) if text.chars().count() == 1 => {
                     let c = text.chars().next().unwrap_or(' ');
@@ -5189,13 +5205,24 @@ impl EditorApp {
                 _ => true,
             });
         });
-        if !enter && typed.is_empty() {
+        if !enter && typed.is_empty() && indent == 0 {
             return;
         }
 
         let Some(doc) = self.open.get_mut(active) else {
             return;
         };
+        if indent != 0 {
+            let typed =
+                editing::indent_line(&doc.text, caret, indent, tab_size, use_spaces);
+            doc.text = typed.text;
+            doc.dirty = true;
+            doc.sync_from_editor();
+            self.needs_job = true;
+            self.pending_caret = Some(typed.caret);
+            self.caret_char = typed.caret;
+            return;
+        }
         let typed = editing::type_into(&doc.text, caret, &typed, enter, tab_size, use_spaces);
         doc.text = typed.text;
         doc.dirty = true;
