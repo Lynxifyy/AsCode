@@ -2605,7 +2605,16 @@ impl EditorApp {
             return;
         }
         let colors = self.colors;
-        let screen = ctx.content_rect().width();
+        // `available_rect` is what is left after the activity bar was added
+        // this frame; `content_rect` still covers the whole window.
+        let screen = ctx.available_rect().width();
+        // A phone shows one pane at a time: the explorer takes the whole
+        // width, and tapping a file (or the activity icon) hands it back to
+        // the editor. A 220px panel beside a 170px editor is unusable.
+        if self.narrow {
+            self.side_bar_phone(ctx);
+            return;
+        }
         let default_width: f32 = if screen < 900.0 { 230.0 } else { 280.0 };
         // A view with one long unbreakable line (the Run view's help text)
         // used to stretch the panel to most of a phone screen; clamp it to the
@@ -2618,6 +2627,27 @@ impl EditorApp {
             .max_width(max_width)
             .frame(egui::Frame::NONE.fill(colors.side_bar))
             .show(ctx, |ui| {
+                self.side_bar_body(ui);
+            });
+    }
+
+    /// The explorer, full width, when the window is phone sized.
+    fn side_bar_phone(&mut self, ctx: &egui::Context) {
+        let colors = self.colors;
+        let width = ctx.available_rect().width();
+        egui::SidePanel::left("side-bar")
+            .resizable(false)
+            .exact_width(width)
+            .frame(egui::Frame::NONE.fill(colors.side_bar))
+            .show(ctx, |ui| {
+                self.side_bar_body(ui);
+            });
+    }
+
+    fn side_bar_body(&mut self, ui: &mut egui::Ui) {
+        let colors = self.colors;
+        {
+            {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
@@ -2690,7 +2720,8 @@ impl EditorApp {
                         self.apply_extensions_action(action);
                     }
                 }
-            });
+            }
+        }
     }
 
     /// Items in the side bar's `…` menu, per view.
@@ -4164,6 +4195,9 @@ impl EditorApp {
                     self.panel_tab = PanelTab::Problems;
                 }
 
+                // Items are dropped, not overlapped, when the bar is narrow:
+                // on a phone the left group alone can fill it.
+                let left_end = x;
                 let mut xr = rect.right();
                 let mut right_item = |ui: &mut egui::Ui,
                                       text: &str,
@@ -4175,6 +4209,13 @@ impl EditorApp {
                         colors.status_text,
                     );
                     let width = galley.size().x + if icon.is_some() { 26.0 } else { 18.0 };
+                    if xr - width < left_end + 6.0 {
+                        return ui.interact(
+                            egui::Rect::NOTHING,
+                            egui::Id::new(("status-dropped", id)),
+                            egui::Sense::hover(),
+                        );
+                    }
                     let item = egui::Rect::from_min_size(
                         egui::Pos2::new(xr - width, rect.top()),
                         egui::Vec2::new(width, STATUS_HEIGHT),
@@ -4214,6 +4255,29 @@ impl EditorApp {
                 }
                 if right_item(ui, "", Some(icons::Icon::Feedback), "feedback").clicked() {
                     self.dialog = Some(Dialog::Feedback);
+                }
+                let position = if let Some(doc) = self.active_doc() {
+                    let selection = doc.buffer.cursors().items().first().copied();
+                    match selection {
+                        Some(range) if !range.is_empty() => {
+                            let lines = range.end().line as i64 - range.start().line as i64 + 1;
+                            format!(
+                                "Ln {}, Col {} ({lines} selected)",
+                                self.cursor.line + 1,
+                                self.cursor.character + 1
+                            )
+                        }
+                        _ => format!(
+                            "Ln {}, Col {}",
+                            self.cursor.line + 1,
+                            self.cursor.character + 1
+                        ),
+                    }
+                } else {
+                    String::new()
+                };
+                if right_item(ui, &position, None, "position").clicked() {
+                    self.open_palette(PaletteMode::GotoLine);
                 }
                 let (language, dirty) = self
                     .active_doc()
@@ -4255,29 +4319,6 @@ impl EditorApp {
                 .clicked()
                 {
                     self.cycle_indent();
-                }
-                let position = if let Some(doc) = self.active_doc() {
-                    let selection = doc.buffer.cursors().items().first().copied();
-                    match selection {
-                        Some(range) if !range.is_empty() => {
-                            let lines = range.end().line as i64 - range.start().line as i64 + 1;
-                            format!(
-                                "Ln {}, Col {} ({lines} selected)",
-                                self.cursor.line + 1,
-                                self.cursor.character + 1
-                            )
-                        }
-                        _ => format!(
-                            "Ln {}, Col {}",
-                            self.cursor.line + 1,
-                            self.cursor.character + 1
-                        ),
-                    }
-                } else {
-                    String::new()
-                };
-                if right_item(ui, &position, None, "position").clicked() {
-                    self.open_palette(PaletteMode::GotoLine);
                 }
                 let _ = dirty;
             });
