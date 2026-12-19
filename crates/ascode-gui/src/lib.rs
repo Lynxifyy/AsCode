@@ -1906,6 +1906,22 @@ impl EditorApp {
                 Resolution::None => {}
             }
         }
+        // egui's text widget keeps an undo history of its own, which knows
+        // nothing about edits made at several cursors. The buffer's history is
+        // the real one, so the widget never sees these chords.
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Z | egui::Key::Y,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl || modifiers.command
+                )
+            })
+        });
         let _ = modifiers;
     }
 
@@ -5004,6 +5020,7 @@ impl EditorApp {
         // drew. Reading it back would undo the move and make the next
         // keystroke land one character short.
         let edited = output.response.changed();
+        let was_caret = self.caret_char;
         let mut applied = None;
         if active {
             if let Some(at) = self.pending_caret.take() {
@@ -5118,6 +5135,23 @@ impl EditorApp {
             }
         }
         doc.sync_from_editor();
+        // The widget carries one selection; writing it back is what lets
+        // commands (Ctrl+D, indent, comment) act on what the user clicked or
+        // dragged. It only happens when the widget moved the caret itself, so
+        // a multi-cursor set from a command survives the next frame.
+        if active && applied.is_none() {
+            if let Some(range) = output.cursor_range {
+                if range.primary.index != was_caret {
+                    let anchor = byte_of(&doc.text, range.secondary.index);
+                    let primary = byte_of(&doc.text, range.primary.index);
+                    let selection = Selection::new(
+                        doc.buffer.position_at(anchor),
+                        doc.buffer.position_at(primary),
+                    );
+                    doc.buffer.set_cursors(CursorSet::single(selection));
+                }
+            }
+        }
         if doc.dirty {
             let uri = doc.uri.clone();
             self.tabs.mark_dirty(&uri, true);
@@ -5182,6 +5216,13 @@ impl EditorApp {
             }
         }
 
+        // With more than one cursor the widget would only type at its own
+        // caret, so every keystroke is taken over and applied to all of them.
+        let multi = self
+            .open
+            .get(active)
+            .map(|doc| doc.buffer.cursors().len() > 1)
+            .unwrap_or(false);
         let mut enter = false;
         let mut indent = 0;
         let mut typed: Vec<char> = Vec::new();
@@ -5207,7 +5248,8 @@ impl EditorApp {
             input.events.retain(|event| match event {
                 egui::Event::Text(text) if text.chars().count() == 1 => {
                     let c = text.chars().next().unwrap_or(' ');
-                    if matches!(c, '(' | '[' | '{' | ')' | ']' | '}' | '"' | '\'' | '`') {
+                    if multi || matches!(c, '(' | '[' | '{' | ')' | ']' | '}' | '"' | '\'' | '`')
+                    {
                         typed.push(c);
                         false
                     } else {
@@ -5234,6 +5276,56 @@ impl EditorApp {
             self.pending_caret = Some(typed.caret);
             self.caret_char = typed.caret;
             return;
+        }
+        if multi {
+            let cursors: Vec<(usize, usize)> = doc
+                .buffer
+                .cursors()
+                .items()
+                .iter()
+                .map(|selection| {
+                    (
+                        caret_of(&doc.text, selection.start().line, selection.start().character),
+                        caret_of(&doc.text, selection.end().line, selection.end().character),
+                    )
+                })
+                .collect();
+            let (edits, carets) =
+                editing::type_at_cursors(&doc.text, &cursors, &typed, enter, tab_size, use_spaces);
+            if !edits.is_empty() || enter {
+                let text_edits: Vec<ascode_text::TextEdit> = edits
+                    .iter()
+                    .map(|edit| {
+                        ascode_text::TextEdit::replace(
+                            Range::new(
+                                doc.buffer.position_at(byte_of(&doc.text, edit.start)),
+                                doc.buffer.position_at(byte_of(&doc.text, edit.end)),
+                            ),
+                            &edit.text,
+                        )
+                    })
+                    .collect();
+                let positions: Vec<Position> = carets
+                    .iter()
+                    .map(|caret| doc.buffer.position_at(byte_of(&doc.text, *caret)))
+                    .collect();
+                if doc.buffer.type_edits(text_edits).is_ok() {
+                    let primary = doc
+                        .buffer
+                        .cursors()
+                        .primary_index()
+                        .min(positions.len().saturating_sub(1));
+                    doc.buffer.set_cursors(CursorSet::new(
+                        positions
+                            .into_iter()
+                            .map(Selection::cursor)
+                            .collect(),
+                        primary,
+                    ));
+                    self.after_buffer_edit(active);
+                    return;
+                }
+            }
         }
         let typed = editing::type_into(&doc.text, caret, &typed, enter, tab_size, use_spaces);
         doc.text = typed.text;
@@ -7465,6 +7557,14 @@ fn line_char_of(text: &str, caret: usize) -> (u32, u32) {
 }
 
 /// Char offset of a zero-based line and character, clamped to the text.
+/// Character offset to the byte offset `TextBuffer::position_at` expects.
+fn byte_of(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
 fn caret_of(text: &str, line: u32, character: u32) -> usize {
     let mut current_line = 0;
     let mut offset = 0;

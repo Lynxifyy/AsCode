@@ -324,6 +324,20 @@ impl TextBuffer {
     /// Edits are applied bottom-up so earlier ranges stay valid; the returned
     /// vector is in ascending document order.
     pub fn apply_edits(&mut self, edits: Vec<TextEdit>) -> Result<Vec<AppliedEdit>, TextError> {
+        self.apply_edits_with(edits, false)
+    }
+
+    /// Apply one keystroke's edits at every cursor, merged into the previous
+    /// step when that step typed forward at the same cursors.
+    pub fn type_edits(&mut self, edits: Vec<TextEdit>) -> Result<Vec<AppliedEdit>, TextError> {
+        self.apply_edits_with(edits, true)
+    }
+
+    fn apply_edits_with(
+        &mut self,
+        edits: Vec<TextEdit>,
+        coalesce_typing: bool,
+    ) -> Result<Vec<AppliedEdit>, TextError> {
         let before = self.cursors.clone();
         let mut edits = sorted_edits(edits)?;
         for edit in &mut edits {
@@ -375,7 +389,7 @@ impl TextBuffer {
                 let new_range = Range::new(start_pos, self.position_at(new_end));
                 self.record_change(Range::new(start_pos, end_pos), new_range, removed, inserted);
             }
-            self.record(applied.clone(), before, false);
+            self.record(applied.clone(), before, coalesce_typing);
         }
         Ok(applied)
     }
@@ -395,6 +409,9 @@ impl TextBuffer {
     /// Merge a keystroke into the previous transaction so a run of typing or
     /// backspacing produces a single undo step, as editors do.
     fn try_coalesce(&mut self, edits: &[AppliedEdit]) -> bool {
+        if edits.len() > 1 {
+            return self.try_coalesce_many(edits);
+        }
         let [edit] = edits else { return false };
         let Some(last) = self.undo.last_mut() else {
             return false;
@@ -436,16 +453,48 @@ impl TextBuffer {
         true
     }
 
+    /// Merge a keystroke typed at several cursors into the previous one, when
+    /// the previous step used the same cursors and every edit only inserted.
+    fn try_coalesce_many(&mut self, edits: &[AppliedEdit]) -> bool {
+        let Some(last) = self.undo.last_mut() else {
+            return false;
+        };
+        if last.edits.len() != edits.len() {
+            return false;
+        }
+        let plain = |edit: &AppliedEdit| {
+            edit.removed.is_empty() && !edit.inserted.is_empty() && !edit.inserted.contains('\n')
+        };
+        if !edits.iter().all(plain) || !last.edits.iter().all(plain) {
+            return false;
+        }
+        let shifts = batch_shifts(&last.edits);
+        if !last
+            .edits
+            .iter()
+            .zip(&shifts)
+            .zip(edits)
+            .all(|((prev, shift), edit)| (prev.end() as i64 + shift) == edit.start as i64)
+        {
+            return false;
+        }
+        for (prev, edit) in last.edits.iter_mut().zip(edits) {
+            prev.inserted.push_str(&edit.inserted);
+        }
+        true
+    }
+
     pub fn undo(&mut self) -> Option<Transaction> {
         let transaction = self.undo.undo()?;
+        let shifts = batch_shifts(&transaction.edits);
         // Undo removes what the transaction inserted, so the span is measured
         // against the inserted text in the current document.
         let span = transaction
             .edits
-            .iter()
-            .map(|e| e.start)
-            .min()
-            .zip(transaction.edits.iter().map(|e| e.end()).max());
+            .first()
+            .zip(transaction.edits.last())
+            .zip(shifts.last())
+            .map(|((first, last), shift)| (first.start, (last.end() as i64 + shift) as usize));
         let before = span.map(|(start, end)| {
             (
                 start,
@@ -455,10 +504,11 @@ impl TextBuffer {
                 self.slice(start, end),
             )
         });
-        for edit in transaction.edits.iter().rev() {
+        for (edit, shift) in transaction.edits.iter().zip(&shifts).rev() {
             let inverse = edit.inverse();
-            self.rope.remove(inverse.start, inverse.removed_end());
-            self.rope.insert(inverse.start, &inverse.inserted);
+            let start = (inverse.start as i64 + shift) as usize;
+            self.rope.remove(start, start + inverse.removed.len());
+            self.rope.insert(start, &inverse.inserted);
         }
         self.cursors = transaction.selection_before.clone();
         self.bump();
@@ -478,12 +528,15 @@ impl TextBuffer {
 
     pub fn redo(&mut self) -> Option<Transaction> {
         let transaction = self.undo.redo()?;
+        let shifts = batch_shifts(&transaction.edits);
         let span = transaction
             .edits
-            .iter()
-            .map(|e| e.start)
-            .min()
-            .zip(transaction.edits.iter().map(|e| e.removed_end()).max());
+            .first()
+            .zip(transaction.edits.last())
+            .zip(shifts.last())
+            .map(|((first, last), shift)| {
+                (first.start, (last.removed_end() as i64 + shift) as usize)
+            });
         let before = span.map(|(start, end)| {
             (
                 start,
@@ -493,9 +546,10 @@ impl TextBuffer {
                 self.slice(start, end),
             )
         });
-        for edit in &transaction.edits {
-            self.rope.remove(edit.start, edit.removed_end());
-            self.rope.insert(edit.start, &edit.inserted);
+        for (edit, shift) in transaction.edits.iter().zip(&shifts) {
+            let start = (edit.start as i64 + shift) as usize;
+            self.rope.remove(start, start + edit.removed.len());
+            self.rope.insert(start, &edit.inserted);
         }
         self.cursors = transaction.selection_after.clone();
         self.bump();
@@ -563,6 +617,20 @@ pub fn strip_eol(line: &str) -> &str {
     line.strip_suffix('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .unwrap_or(line)
+}
+
+/// Where each edit of a batch sits once the edits before it have been applied.
+/// A transaction's edits carry offsets from the document it started with, so
+/// replaying them in either direction needs the running shift of the earlier
+/// ones.
+fn batch_shifts(edits: &[AppliedEdit]) -> Vec<i64> {
+    let mut shifts = Vec::with_capacity(edits.len());
+    let mut shift = 0i64;
+    for edit in edits {
+        shifts.push(shift);
+        shift += edit.inserted.len() as i64 - edit.removed.len() as i64;
+    }
+    shifts
 }
 
 #[cfg(test)]
@@ -667,6 +735,35 @@ mod tests {
         assert_eq!(buf.text(), "");
         buf.redo().unwrap();
         assert_eq!(buf.text(), "fn x");
+    }
+
+    #[test]
+    fn typing_at_two_cursors_is_one_undo_step() {
+        let mut buf = TextBuffer::new("aa\nbb");
+        let type_at = |buf: &mut TextBuffer, cursors: &[(u32, u32)], text: &str| {
+            let edits: Vec<TextEdit> = cursors
+                .iter()
+                .map(|(line, character)| {
+                    TextEdit::replace(
+                        Range::new(
+                            Position::new(*line, *character),
+                            Position::new(*line, *character),
+                        ),
+                        text,
+                    )
+                })
+                .collect();
+            buf.type_edits(edits).unwrap();
+        };
+        type_at(&mut buf, &[(0, 2), (1, 2)], "x");
+        assert_eq!(buf.text(), "aax\nbbx");
+        type_at(&mut buf, &[(0, 3), (1, 3)], "y");
+        assert_eq!(buf.text(), "aaxy\nbbxy");
+        assert_eq!(buf.undo_len(), 1);
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "aa\nbb");
+        buf.redo().unwrap();
+        assert_eq!(buf.text(), "aaxy\nbbxy");
     }
 
     #[test]

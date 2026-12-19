@@ -260,6 +260,25 @@ mod tests {
     }
 
     #[test]
+    fn multi_cursor_insert_undoes_cleanly() {
+        let mut buf = TextBuffer::new("aa\nbb");
+        let cursors = CursorSet::new(
+            vec![
+                Selection::cursor(Position::new(0, 2)),
+                Selection::cursor(Position::new(1, 2)),
+            ],
+            1,
+        );
+        buf.set_cursors(cursors.clone());
+        insert_at_cursors(&mut buf, &cursors, "xy");
+        assert_eq!(buf.text(), "aaxy\nbbxy");
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "aa\nbb");
+        buf.redo().unwrap();
+        assert_eq!(buf.text(), "aaxy\nbbxy");
+    }
+
+    #[test]
     fn move_line_up_swaps_with_previous() {
         let mut buf = TextBuffer::new("a\nb\nc");
         let cursors = move_lines_up(&mut buf, &cursor(1, 0));

@@ -208,6 +208,72 @@ pub fn type_into(
     Typing { text, caret }
 }
 
+/// One replacement produced by typing at a cursor, in character offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedEdit {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// Type `typed` at every cursor at once.
+///
+/// Returns the edits to apply (sorted by position) and the caret each cursor
+/// ends up on, in the order the cursors came in. Rules that need to look at
+/// what follows the caret — typing over a closer, auto-closing a bracket —
+/// only run for a single typed character, which is what a keystroke is.
+pub fn type_at_cursors(
+    text: &str,
+    cursors: &[(usize, usize)],
+    typed: &[char],
+    enter: bool,
+    tab_size: u32,
+    use_spaces: bool,
+) -> (Vec<TypedEdit>, Vec<usize>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut edits = Vec::with_capacity(cursors.len());
+    let mut carets = Vec::with_capacity(cursors.len());
+    for &(start, end) in cursors {
+        let (start, end) = (start.min(chars.len()), end.min(chars.len()));
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        if enter {
+            let line_start = chars[..start]
+                .iter()
+                .rposition(|c| *c == '\n')
+                .map(|at| at + 1)
+                .unwrap_or(0);
+            let line: String = chars[line_start..start].iter().collect();
+            let insert = format!("\n{}", auto_indent(&line, tab_size, use_spaces));
+            carets.push(start + insert.chars().count());
+            edits.push(TypedEdit {
+                start,
+                end,
+                text: insert,
+            });
+            continue;
+        }
+        let mut insert: String = typed.iter().collect();
+        if start == end && typed.len() == 1 {
+            let c = typed[0];
+            if types_over(c) && chars.get(start) == Some(&c) {
+                carets.push(start + 1);
+                continue;
+            }
+            if let Some(close) = closing_for(c).filter(|_| should_auto_close(text, start, c)) {
+                insert.push(close);
+            }
+        }
+        carets.push(start + insert.chars().count());
+        edits.push(TypedEdit {
+            start,
+            end,
+            text: insert,
+        });
+    }
+    edits.sort_by_key(|edit| edit.start);
+    (edits, carets)
+}
+
 /// Indent (`delta` +1) or outdent (`-1`) the line holding `caret`.
 pub fn indent_line(
     text: &str,
@@ -746,6 +812,44 @@ mod tests {
         assert!(!opens_block("use std::fmt::"));
         assert!(!opens_block("x => y"));
         assert!(opens_block("x =>"));
+    }
+
+    #[test]
+    fn typing_at_cursors_inserts_at_every_one() {
+        let (edits, carets) =
+            type_at_cursors("aa\nbb", &[(0, 0), (4, 4)], &['x'], false, 4, true);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].start, 0);
+        assert_eq!(edits[1].start, 4);
+        assert_eq!(carets, vec![1, 5]);
+
+        let (edits, carets) =
+            type_at_cursors("aa\nbb", &[(0, 2), (3, 5)], &['z'], false, 4, true);
+        assert_eq!(edits[0].text, "z");
+        assert_eq!((edits[0].start, edits[0].end), (0, 2));
+        assert_eq!((edits[1].start, edits[1].end), (3, 5));
+        assert_eq!(carets, vec![1, 4]);
+    }
+
+    #[test]
+    fn typing_at_cursors_steps_over_and_closes() {
+        // Both cursors sit on a closer, so nothing is inserted.
+        let (edits, carets) = type_at_cursors("))", &[(0, 0), (1, 1)], &[')'], false, 4, true);
+        assert!(edits.is_empty());
+        assert_eq!(carets, vec![1, 2]);
+
+        // An opener inserts its pair at each cursor.
+        let (edits, _) = type_at_cursors("ab", &[(0, 0), (2, 2)], &['('], false, 4, true);
+        assert_eq!(edits[0].text, "()");
+        assert_eq!(edits[1].text, "()");
+    }
+
+    #[test]
+    fn enter_at_cursors_keeps_the_indent() {
+        let (edits, carets) =
+            type_at_cursors("    one\n    two", &[(7, 7), (18, 18)], &[], true, 4, true);
+        assert_eq!(edits[0].text, "\n    ");
+        assert_eq!(carets, vec![12, 20]);
     }
 
     #[test]
