@@ -49,6 +49,7 @@ from `cargo xtask parity`.
 | Feature | Status | Crate |
 |---|---|---|
 | LSP client (lifecycle, diagnostics, completion/hover/rename) | done | `ascode-lsp` |
+| LSP document sync: incremental `didChange` ranges, full-text fallback, pull diagnostics (`textDocument/diagnostic` + `previousResultId`) | done | `ascode-lsp`, `ascode-gui` |
 | Language server process transport | done (rust-analyzer, pylsp, tsserver, gopls, clangd; command overridable) | `ascode-lsp`, `ascode-gui` |
 | Extension manifests + activation events | done | `ascode-ext` |
 | Extension host process + API bridge | planned | `ascode-ext` |

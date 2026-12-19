@@ -41,6 +41,21 @@ both `DECCKM` modes, bracketed paste, mouse reports), and terminal tabs with
 new/kill commands. The shell is spawned with `TERM=xterm-256color` and
 `COLORTERM=truecolor` so curses applications stop degrading to dumb output.
 
+**S2 - LSP depth, first half (2026-12-19).** Item 10 opened with document
+sync: `TextBuffer`'s change log is converted into `textDocument/didChange`
+ranges and replayed in order, with a version-continuity check that falls back
+to a full-text change whenever a gap in the log would desync the server (a
+dropped batch, a >1024-edit burst, a reopen). `Client` also speaks pull
+diagnostics now: it advertises `textDocument.diagnostic`, sends
+`textDocument/diagnostic` with `previousResultId`, and folds `full`/`unchanged`
+reports into the same store the pushed ones use. That is not optional any
+more - rust-analyzer 1.100 advertises `diagnosticProvider` and publishes
+nothing after a `didChange`, so a push-only client shows stale errors forever.
+Verified three ways: unit tests over a memory transport, a fixture server that
+rebuilds the document from the ranges it receives, and an ignored test that
+drives a real `rust-analyzer` (fix an error, then add one, and watch the store
+follow).
+
 ## How difficulty is scored
 
 Difficulty = new-subsystem depth x cross-crate churn x integration risk, not
@@ -75,7 +90,7 @@ not build in this order.
 | 7 | Split editor groups / layout engine | 4-6 wk | P1 | egui is immediate mode: panes, drag-to-split and pinned/preview tabs need a persistent layout model |
 | 8 | VT100/xterm terminal emulator + multi-terminal UX | 4-6 wk | P5 | **Delivered in S1**: grid, SGR/256/truecolor, alt screen, scroll regions, reflow on resize, tabs |
 | 9 | Diff/merge editor + git gutter + hunk staging | 4-5 wk | P3, P5 | Aligning two buffers into rows, inline intraline diff, 3-way merge state machine |
-| 10 | LSP depth: incremental `didChange`, workspace symbols, folding/selection ranges, call+type hierarchy, document links, semantic tokens | 3-4 wk | P3, P5 | Correct sync against an out-of-process server while the user types |
+| 10 | LSP depth: workspace symbols, folding/selection ranges, call+type hierarchy, document links, semantic tokens | 3-4 wk | P3, P5 | Incremental `didChange` and pull diagnostics landed; the rest still needs request plumbing per feature |
 | 11 | Editor depth: folding, sticky scroll, indent guides, bracket colorization + guides, linked editing | 3 wk | P5 | Folding in a single `TextEdit` means owning the row model instead of deferring to egui |
 | 12 | Snippets, Emmet, auto-closing/surround pairs, smart select, box selection, ghost-text completions | 3 wk | P3, 11 | A snippet parser with tabstops/transforms, and an inline-text layer egui does not provide |
 | 13 | Settings/theming: TextMate theme loader, file+product icon themes, JSON-schema `settings.json` with completion and hover | 2-3 wk | P2 | Turning arbitrary theme JSON into the small color set the workbench uses without a CSS layer |
@@ -99,7 +114,7 @@ pays immediately.
 |---|---|---|
 | S0 (2-3 wk) | P2, P3, P4, P5, 17 | Enablers + file watching: the first user-visible win, and the plumbing everything else needs |
 | S1 (3-4 wk) | 8 - **delivered** | VT100/xterm grid, truecolor, alt screen, reflow, terminal tabs. The single biggest daily-use gap |
-| S2 (3-4 wk) | 10, 9 | Incremental sync, then git gutter + diff view + hunk staging on the same change plumbing |
+| S2 (3-4 wk) | 10, 9 | Incremental sync + pull diagnostics - **landed**; then git gutter + diff view + hunk staging on the same change plumbing |
 | S3 (3 wk) | 11, 12 | Folding and snippets; folding ranges arrive with item 10 |
 | S4 (3-4 wk) | 14, 15, 16 | Cheap breadth: search, output/tasks/problems, minimap/CodeLens |
 | S5 (3 wk) | P1 | Crate split once the editor file has grown again; do it before the XL items, not after |

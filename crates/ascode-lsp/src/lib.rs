@@ -351,6 +351,54 @@ pub enum Event {
     Unhandled(Value),
 }
 
+/// A single edit, expressed the way `textDocument/didChange` wants it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextChange {
+    pub start: Position,
+    pub end: Position,
+    pub text: String,
+}
+
+impl TextChange {
+    pub fn new(start: Position, end: Position, text: impl Into<String>) -> Self {
+        TextChange {
+            start,
+            end,
+            text: text.into(),
+        }
+    }
+
+    /// The whole document, used when a server only accepts full sync.
+    pub fn full(text: impl Into<String>) -> Self {
+        TextChange {
+            start: Position::default(),
+            end: Position {
+                line: u32::MAX,
+                character: 0,
+            },
+            text: text.into(),
+        }
+    }
+}
+
+/// What a server accepts in `textDocument/didChange`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    None,
+    Full,
+    Incremental,
+}
+
+impl SyncKind {
+    fn from_u64(kind: u64) -> Self {
+        match kind {
+            0 => SyncKind::None,
+            1 => SyncKind::Full,
+            _ => SyncKind::Incremental,
+        }
+    }
+}
+
 pub struct Client<T: Transport> {
     transport: T,
     next_id: i64,
@@ -360,6 +408,10 @@ pub struct Client<T: Transport> {
     capabilities: Value,
     /// Request id -> method, so a response can be routed to a typed parser.
     pending: BTreeMap<i64, String>,
+    /// Last `resultId` per document, so pull requests can be incremental.
+    result_ids: BTreeMap<String, String>,
+    /// Request id -> document, for outstanding `textDocument/diagnostic` pulls.
+    pulls: BTreeMap<i64, String>,
 }
 
 impl<T: Transport> Client<T> {
@@ -372,6 +424,8 @@ impl<T: Transport> Client<T> {
             diagnostics: BTreeMap::new(),
             capabilities: Value::Null,
             pending: BTreeMap::new(),
+            result_ids: BTreeMap::new(),
+            pulls: BTreeMap::new(),
         }
     }
 
@@ -420,7 +474,11 @@ impl<T: Transport> Client<T> {
             "rootUri": root_uri,
             "capabilities": {
                 "textDocument": {
-                    "synchronization": { "dynamicRegistration": false, "didSave": true },
+                    "synchronization": {
+                        "dynamicRegistration": false,
+                        "willSave": false,
+                        "didSave": true
+                    },
                     "completion": { "completionItem": { "snippetSupport": true } },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "definition": { "linkSupport": true },
@@ -455,7 +513,14 @@ impl<T: Transport> Client<T> {
                             "documentationFormat": ["markdown", "plaintext"]
                         }
                     },
-                    "publishDiagnostics": { "relatedInformation": true }
+                    "publishDiagnostics": { "relatedInformation": true },
+                    // Pull diagnostics. Servers such as rust-analyzer only
+                    // refresh their reports when asked, and answering
+                    // `textDocument/diagnostic` is how they are asked.
+                    "diagnostic": {
+                        "dynamicRegistration": false,
+                        "relatedDocumentSupport": false
+                    }
                 },
                 "workspace": { "workspaceFolders": true, "applyEdit": true }
             },
@@ -471,6 +536,11 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn did_open(&mut self, uri: &str, language_id: &str, text: &str) -> Result<(), LspError> {
+        // A second open of the same document is a protocol error; send the new
+        // text as a change instead so the server keeps its state consistent.
+        if self.versions.contains_key(uri) {
+            return self.did_change_full(uri, text);
+        }
         self.versions.insert(uri.to_string(), 1);
         self.send_notification(
             "textDocument/didOpen",
@@ -480,13 +550,75 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// How the server wants document changes: full text, ranges, or nothing.
+    pub fn sync_kind(&self) -> SyncKind {
+        let sync = &self.capabilities["textDocumentSync"];
+        if let Some(kind) = sync.as_u64() {
+            return SyncKind::from_u64(kind);
+        }
+        match sync.get("change").and_then(Value::as_u64) {
+            Some(kind) => SyncKind::from_u64(kind),
+            // Servers that say nothing about sync get the LSP default: full.
+            None => SyncKind::Full,
+        }
+    }
+
+    fn next_version(&mut self, uri: &str) -> i32 {
+        let entry = self.versions.entry(uri.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    /// Send the edits since the last sync, or the whole document when the
+    /// server cannot apply ranges.
+    pub fn did_change(
+        &mut self,
+        uri: &str,
+        changes: &[TextChange],
+        full_text: &str,
+    ) -> Result<(), LspError> {
+        match self.sync_kind() {
+            SyncKind::None => Ok(()),
+            SyncKind::Full => self.did_change_full(uri, full_text),
+            SyncKind::Incremental => {
+                // No ranges means the caller lost track of the edits; a full
+                // document change is legal in every sync mode.
+                if changes.is_empty() {
+                    return self.did_change_full(uri, full_text);
+                }
+                let version = self.next_version(uri);
+                let content: Vec<Value> = changes
+                    .iter()
+                    .map(|change| {
+                        json!({
+                            "range": {
+                                "start": {
+                                    "line": change.start.line,
+                                    "character": change.start.character
+                                },
+                                "end": {
+                                    "line": change.end.line,
+                                    "character": change.end.character
+                                }
+                            },
+                            "text": change.text
+                        })
+                    })
+                    .collect();
+                self.send_notification(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": { "uri": uri, "version": version },
+                        "contentChanges": content
+                    }),
+                )
+            }
+        }
+    }
+
     /// Send a full-document change (simplest correct sync mode).
     pub fn did_change_full(&mut self, uri: &str, text: &str) -> Result<(), LspError> {
-        let version = {
-            let entry = self.versions.entry(uri.to_string()).or_insert(0);
-            *entry += 1;
-            *entry
-        };
+        let version = self.next_version(uri);
         self.send_notification(
             "textDocument/didChange",
             json!({
@@ -652,6 +784,30 @@ impl<T: Transport> Client<T> {
         self.pending.remove(&id)
     }
 
+    /// Whether the server reports diagnostics on request rather than pushing
+    /// them. Pulled reports are the only way to see fresh errors on servers
+    /// that advertise `diagnosticProvider`.
+    pub fn supports_pull_diagnostics(&self) -> bool {
+        self.capabilities
+            .get("diagnosticProvider")
+            .is_some_and(|provider| !provider.is_null())
+    }
+
+    /// Ask for the diagnostics of one document. Returns the request id, or
+    /// `None` when the server only pushes them.
+    pub fn pull_diagnostics(&mut self, uri: &str) -> Result<Option<i64>, LspError> {
+        if !self.supports_pull_diagnostics() {
+            return Ok(None);
+        }
+        let mut params = json!({ "textDocument": { "uri": uri } });
+        if let Some(previous) = self.result_ids.get(uri) {
+            params["previousResultId"] = Value::String(previous.clone());
+        }
+        let id = self.send_request("textDocument/diagnostic", params)?;
+        self.pulls.insert(id, uri.to_string());
+        Ok(Some(id))
+    }
+
     pub fn shutdown(&mut self) -> Result<i64, LspError> {
         let id = self.send_request("shutdown", Value::Null)?;
         self.state = ServerState::Shutdown;
@@ -673,6 +829,23 @@ impl<T: Transport> Client<T> {
     pub fn poll(&mut self) -> Result<Vec<Event>, LspError> {
         let messages = self.transport.receive()?;
         Ok(messages.iter().map(|m| self.handle(m)).collect())
+    }
+
+    /// Fold a `textDocument/diagnostic` reply into the diagnostics store.
+    fn absorb_report(&mut self, uri: String, result: Value) -> Event {
+        let report = parse_diagnostic_report(&result);
+        if let Some(result_id) = report.result_id {
+            self.result_ids.insert(uri.clone(), result_id);
+        }
+        if report.unchanged {
+            let diagnostics = self.diagnostics.get(&uri).cloned().unwrap_or_default();
+            return Event::Diagnostics { uri, diagnostics };
+        }
+        self.diagnostics.insert(uri.clone(), report.diagnostics.clone());
+        Event::Diagnostics {
+            uri,
+            diagnostics: report.diagnostics,
+        }
     }
 
     /// Handle a decoded message, updating diagnostics and state.
@@ -712,6 +885,12 @@ impl<T: Transport> Client<T> {
         if let Some(id) = message.get("id").and_then(|i| i.as_i64()) {
             let result = message.get("result").cloned();
             let error = message.get("error").cloned();
+            if error.is_none() {
+                if let Some(uri) = self.pulls.remove(&id) {
+                    self.pending.remove(&id);
+                    return self.absorb_report(uri, result.unwrap_or(Value::Null));
+                }
+            }
             if self.state == ServerState::Initializing && error.is_none() {
                 if let Some(caps) = result.as_ref().and_then(|r| r.get("capabilities")) {
                     self.capabilities = caps.clone();
@@ -720,6 +899,31 @@ impl<T: Transport> Client<T> {
             return Event::Response { id, result, error };
         }
         Event::Unhandled(message.clone())
+    }
+}
+
+/// A `textDocument/diagnostic` reply: either a fresh list or "nothing changed".
+pub struct DiagnosticReport {
+    pub unchanged: bool,
+    pub result_id: Option<String>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+pub fn parse_diagnostic_report(value: &Value) -> DiagnosticReport {
+    let result_id = value
+        .get("resultId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let unchanged = value.get("kind").and_then(Value::as_str) == Some("unchanged");
+    let diagnostics = value
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(parse_diagnostic).collect())
+        .unwrap_or_default();
+    DiagnosticReport {
+        unchanged,
+        result_id,
+        diagnostics,
     }
 }
 
@@ -816,6 +1020,192 @@ mod tests {
         assert_eq!(sent[0]["method"], "textDocument/completion");
         assert_eq!(sent[0]["params"]["position"]["line"], 3);
         assert_eq!(sent[0]["params"]["position"]["character"], 7);
+    }
+
+    fn initialized_with(capabilities: Value) -> Client<MemoryTransport> {
+        let mut client = Client::new(MemoryTransport::default());
+        client.initialize("file:///work", "AsCode").unwrap();
+        client.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "capabilities": capabilities }
+        }));
+        client
+    }
+
+    #[test]
+    fn sync_kind_reads_both_capability_shapes() {
+        let cases = [
+            (json!({}), SyncKind::Full),
+            (json!({ "textDocumentSync": 0 }), SyncKind::None),
+            (json!({ "textDocumentSync": 1 }), SyncKind::Full),
+            (json!({ "textDocumentSync": 2 }), SyncKind::Incremental),
+            (
+                json!({ "textDocumentSync": { "openClose": true, "change": 2 } }),
+                SyncKind::Incremental,
+            ),
+            (
+                json!({ "textDocumentSync": { "change": 1 } }),
+                SyncKind::Full,
+            ),
+        ];
+        for (capabilities, expected) in cases {
+            let client = initialized_with(capabilities.clone());
+            assert_eq!(client.sync_kind(), expected, "{capabilities}");
+        }
+    }
+
+    #[test]
+    fn incremental_sync_sends_ranges_in_order() {
+        let mut client = initialized_with(json!({ "textDocumentSync": { "change": 2 } }));
+        client
+            .did_open("file:///a.rs", "rust", "fn main() {}")
+            .unwrap();
+        client
+            .did_change(
+                "file:///a.rs",
+                &[
+                    TextChange::new(
+                        Position { line: 0, character: 3 },
+                        Position { line: 0, character: 7 },
+                        "other",
+                    ),
+                    TextChange::new(
+                        Position { line: 0, character: 14 },
+                        Position { line: 0, character: 14 },
+                        "\n",
+                    ),
+                ],
+                "fn other() {}\n",
+            )
+            .unwrap();
+        let sent = &client.transport.sent;
+        assert_eq!(sent[2]["method"], "textDocument/didChange");
+        assert_eq!(sent[2]["params"]["textDocument"]["version"], 2);
+        let changes = sent[2]["params"]["contentChanges"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["range"]["start"]["character"], 3);
+        assert_eq!(changes[0]["range"]["end"]["character"], 7);
+        assert_eq!(changes[0]["text"], "other");
+        assert_eq!(changes[1]["range"]["start"]["line"], 0);
+        assert_eq!(changes[1]["text"], "\n");
+        assert!(changes[0].get("rangeLength").is_none());
+    }
+
+    #[test]
+    fn full_sync_servers_get_the_whole_document() {
+        let mut client = initialized_with(json!({ "textDocumentSync": 1 }));
+        client
+            .did_change(
+                "file:///a.rs",
+                &[TextChange::new(
+                    Position { line: 0, character: 0 },
+                    Position { line: 0, character: 1 },
+                    "x",
+                )],
+                "the whole text",
+            )
+            .unwrap();
+        let changes = &client.transport.sent[1]["params"]["contentChanges"];
+        assert_eq!(changes.as_array().unwrap().len(), 1);
+        assert_eq!(changes[0]["text"], "the whole text");
+        assert!(changes[0].get("range").is_none());
+    }
+
+    #[test]
+    fn servers_that_want_no_sync_get_no_did_change() {
+        let mut client = initialized_with(json!({ "textDocumentSync": 0 }));
+        client
+            .did_change(
+                "file:///a.rs",
+                &[TextChange::new(
+                    Position { line: 0, character: 0 },
+                    Position { line: 0, character: 1 },
+                    "x",
+                )],
+                "text",
+            )
+            .unwrap();
+        assert_eq!(client.transport.sent.len(), 1);
+    }
+
+    #[test]
+    fn pull_diagnostics_round_trip() {
+        let mut client = initialized_with(json!({
+            "textDocumentSync": 2,
+            "diagnosticProvider": { "identifier": "fixture", "interFileDependencies": true }
+        }));
+        assert!(client.supports_pull_diagnostics());
+        let id = client.pull_diagnostics("file:///a.rs").unwrap().unwrap();
+        let sent = &client.transport.sent;
+        assert_eq!(sent[1]["method"], "textDocument/diagnostic");
+        assert_eq!(sent[1]["params"]["textDocument"]["uri"], "file:///a.rs");
+        assert!(sent[1]["params"].get("previousResultId").is_none());
+
+        let event = client.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "kind": "full",
+                "resultId": "r1",
+                "items": [{
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 9}},
+                    "severity": 1,
+                    "message": "cannot find value",
+                    "source": "rust-analyzer"
+                }]
+            }
+        }));
+        match event {
+            Event::Diagnostics { uri, diagnostics } => {
+                assert_eq!(uri, "file:///a.rs");
+                assert_eq!(diagnostics.len(), 1);
+                assert_eq!(diagnostics[0].line, 2);
+                assert_eq!(diagnostics[0].message, "cannot find value");
+            }
+            other => panic!("expected diagnostics, got {other:?}"),
+        }
+        assert_eq!(client.diagnostics("file:///a.rs").len(), 1);
+        assert!(client.take_pending(id).is_none(), "pull ids are consumed");
+
+        // The next pull is incremental and reports "unchanged" for an
+        // unchanged document; the list must survive it.
+        let id = client.pull_diagnostics("file:///a.rs").unwrap().unwrap();
+        assert_eq!(
+            client.transport.sent[2]["params"]["previousResultId"],
+            "r1"
+        );
+        let event = client.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "kind": "unchanged", "resultId": "r1" }
+        }));
+        assert!(matches!(event, Event::Diagnostics { .. }));
+        assert_eq!(client.diagnostics("file:///a.rs").len(), 1);
+    }
+
+    #[test]
+    fn opening_twice_becomes_a_change() {
+        let mut client = initialized_with(json!({ "textDocumentSync": 1 }));
+        client
+            .did_open("file:///a.rs", "rust", "fn main() {}")
+            .unwrap();
+        client
+            .did_open("file:///a.rs", "rust", "fn main() { }")
+            .unwrap();
+        let sent = &client.transport.sent;
+        assert_eq!(sent[1]["method"], "textDocument/didOpen");
+        assert_eq!(sent[2]["method"], "textDocument/didChange");
+        assert_eq!(sent[2]["params"]["textDocument"]["version"], 2);
+        assert_eq!(sent[2]["params"]["contentChanges"][0]["text"], "fn main() { }");
+    }
+
+    #[test]
+    fn push_only_servers_are_never_pulled() {
+        let mut client = initialized_with(json!({ "textDocumentSync": 1 }));
+        assert!(!client.supports_pull_diagnostics());
+        assert_eq!(client.pull_diagnostics("file:///a.rs").unwrap(), None);
+        assert_eq!(client.transport.sent.len(), 1, "only the initialize went out");
     }
 
     #[test]

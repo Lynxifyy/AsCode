@@ -12,7 +12,7 @@ mod rope;
 mod selection;
 mod undo;
 
-pub use buffer::{Eol, TextBuffer};
+pub use buffer::{ChangeEvent, Eol, TextBuffer};
 pub use edit::{AppliedEdit, TextEdit};
 pub use rope::Rope;
 pub use selection::{CursorSet, Selection};

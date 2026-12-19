@@ -10,8 +10,44 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ascode_lsp::{Client, Event, ProcessServer};
+use ascode_lsp::{Client, Event, ProcessServer, TextChange};
+use ascode_text::ChangeEvent;
 use serde_json::{json, Value};
+
+/// Turn the buffer's change log into `didChange` ranges, or `None` when the log
+/// does not cover `synced_version..=version` and the caller has to send the
+/// whole document instead.
+pub fn incremental_changes(
+    events: &[ChangeEvent],
+    synced_version: u64,
+    version: u64,
+) -> Option<Vec<TextChange>> {
+    let continuous = !events.is_empty()
+        && events.len() as u64 == version.saturating_sub(synced_version)
+        && events.first().map(|event| event.version) == Some(synced_version + 1)
+        && events.last().map(|event| event.version) == Some(version);
+    if !continuous {
+        return None;
+    }
+    Some(
+        events
+            .iter()
+            .map(|event| {
+                TextChange::new(
+                    ascode_lsp::Position {
+                        line: event.range.start.line,
+                        character: event.range.start.character,
+                    },
+                    ascode_lsp::Position {
+                        line: event.range.end.line,
+                        character: event.range.end.character,
+                    },
+                    event.inserted.clone(),
+                )
+            })
+            .collect(),
+    )
+}
 
 /// What the user asked for; the reply carries the same tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,6 +78,7 @@ enum Command {
     },
     Change {
         uri: String,
+        changes: Vec<ascode_lsp::TextChange>,
         text: String,
     },
     Save {
@@ -191,11 +228,20 @@ impl LspManager {
         );
     }
 
-    pub fn change(&mut self, language: &str, path: &Path, text: &str) {
+    /// Sync the edits since the last change. Servers that only understand
+    /// full sync still get `text`; the rest apply `changes` in order.
+    pub fn change(
+        &mut self,
+        language: &str,
+        path: &Path,
+        changes: &[ascode_lsp::TextChange],
+        text: &str,
+    ) {
         self.send(
             language,
             Command::Change {
                 uri: path_to_uri(path),
+                changes: changes.to_vec(),
                 text: text.to_string(),
             },
         );
@@ -541,7 +587,16 @@ fn run_server(
 
     // token -> kind, so a response can be tagged for the UI.
     let mut pending: HashMap<i64, (u64, Kind)> = HashMap::new();
+    // Servers answer a pull taken mid-analysis with "nothing yet". One extra
+    // pull shortly after an edit catches those without polling forever.
+    let mut recheck: Option<(Instant, String)> = None;
     loop {
+        if let Some((at, uri)) = recheck.clone() {
+            if Instant::now() >= at {
+                let _ = client.pull_diagnostics(&uri);
+                recheck = None;
+            }
+        }
         let mut handled = false;
         while let Some(line) = client.transport_mut().stderr_line() {
             let _ = responses.send(Response::Log {
@@ -602,12 +657,20 @@ fn run_server(
                     text,
                 }) => {
                     let _ = client.did_open(&uri, &id, &text);
+                    let _ = client.pull_diagnostics(&uri);
                 }
-                Ok(Command::Change { uri, text }) => {
-                    let _ = client.did_change_full(&uri, &text);
+                Ok(Command::Change {
+                    uri,
+                    changes,
+                    text,
+                }) => {
+                    let _ = client.did_change(&uri, &changes, &text);
+                    let _ = client.pull_diagnostics(&uri);
+                    recheck = Some((Instant::now() + Duration::from_millis(700), uri));
                 }
                 Ok(Command::Save { uri, text }) => {
                     let _ = client.did_save(&uri, &text);
+                    let _ = client.pull_diagnostics(&uri);
                 }
                 Ok(Command::Close { uri }) => {
                     let _ = client.did_close(&uri);
@@ -728,6 +791,88 @@ mod tests {
         assert_eq!(uri, "file:///work/my%20project/a%20b.rs");
         assert_eq!(uri_to_path(&uri).unwrap(), PathBuf::from(path));
         assert!(uri_to_path("https://example.com").is_none());
+    }
+
+    #[test]
+    fn change_log_becomes_did_change_ranges() {
+        let mut buffer = ascode_text::TextBuffer::new("fn main() {}\n");
+        buffer.replace(
+            ascode_text::Range::new(
+                ascode_text::Position {
+                    line: 0,
+                    character: 3,
+                },
+                ascode_text::Position {
+                    line: 0,
+                    character: 7,
+                },
+            ),
+            "other",
+        );
+        buffer.replace(
+            ascode_text::Range::new(
+                ascode_text::Position {
+                    line: 0,
+                    character: 13,
+                },
+                ascode_text::Position {
+                    line: 0,
+                    character: 13,
+                },
+            ),
+            "\nsecond",
+        );
+        let version = buffer.version();
+        let events = buffer.take_changes();
+        let changes = incremental_changes(&events, 1, version).expect("continuous log");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].start.character, 3);
+        assert_eq!(changes[0].end.character, 7);
+        assert_eq!(changes[0].text, "other");
+        assert_eq!(changes[1].start.line, 0);
+        assert_eq!(changes[1].text, "\nsecond");
+        // Applying the ranges to the original text must reproduce the buffer.
+        let mut text = String::from("fn main() {}\n");
+        for change in &changes {
+            let mut offset = 0;
+            let lines: Vec<&str> = text.split('\n').collect();
+            for line in lines.iter().take(change.start.line as usize) {
+                offset += line.chars().count() + 1;
+            }
+            offset += change.start.character as usize;
+            let start = offset;
+            let mut end_offset = 0;
+            for line in lines.iter().take(change.end.line as usize) {
+                end_offset += line.chars().count() + 1;
+            }
+            let end = end_offset + change.end.character as usize;
+            text.replace_range(start..end, &change.text);
+        }
+        assert_eq!(text, buffer.text());
+    }
+
+    #[test]
+    fn a_gap_in_the_change_log_asks_for_full_text() {
+        let mut buffer = ascode_text::TextBuffer::new("one\n");
+        buffer.replace(
+            ascode_text::Range::new(
+                ascode_text::Position {
+                    line: 0,
+                    character: 0,
+                },
+                ascode_text::Position {
+                    line: 0,
+                    character: 3,
+                },
+            ),
+            "two",
+        );
+        let version = buffer.version();
+        let events = buffer.take_changes();
+        // The caller already synced a later version: ranges would desync.
+        assert!(incremental_changes(&events, version, version).is_none());
+        assert!(incremental_changes(&[], 1, version).is_none());
+        assert!(incremental_changes(&events, 1, version).is_some());
     }
 
     #[test]

@@ -166,6 +166,9 @@ struct OpenDocument {
     /// Set once the user picks a language by hand; automatic detection stops
     /// second-guessing them from then on.
     language_explicit: bool,
+    /// Buffer version the language server has seen, so a gap in the change
+    /// log can be repaired with a full-text sync instead of desyncing it.
+    synced_version: u64,
 }
 
 /// Outcome of comparing a document with its file on disk.
@@ -192,6 +195,7 @@ impl OpenDocument {
             highlight_job: LayoutJob::default(),
             dirty: false,
             language_explicit: false,
+            synced_version: 1,
         };
         doc.rehighlight();
         doc
@@ -5626,10 +5630,15 @@ impl EditorApp {
                 .unwrap_or(true);
             if due {
                 self.lsp_dirty = false;
-                if let Some(doc) = self.open.get(self.active) {
+                if let Some(doc) = self.open.get_mut(self.active) {
+                    let version = doc.buffer.version();
+                    let events = doc.buffer.take_changes();
+                    let changes = lsp::incremental_changes(&events, doc.synced_version, version)
+                        .unwrap_or_default();
+                    doc.synced_version = version;
                     let (language, path, text) =
                         (doc.language.clone(), doc.path.clone(), doc.text.clone());
-                    self.lsp.change(&language, &path, &text);
+                    self.lsp.change(&language, &path, &changes, &text);
                 }
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
