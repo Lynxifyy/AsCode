@@ -186,6 +186,29 @@ pub fn toggle_comment(buf: &mut TextBuffer, cursors: &CursorSet, token: &str) ->
 }
 
 /// Replace every cursor/selection with `text`, returning the new cursors.
+/// Add a cursor on the line `delta` away from each existing one, keeping the
+/// column where the line is long enough. Used by Ctrl+Alt+Up/Down.
+pub fn add_cursor(buf: &TextBuffer, cursors: &CursorSet, delta: i32) -> CursorSet {
+    let mut set = cursors.clone();
+    for selection in cursors.items() {
+        let line = selection.active.line as i32 + delta;
+        if line < 0 || line as u32 >= buf.line_count() {
+            continue;
+        }
+        let line = line as u32;
+        let character = selection.active.character.min(buf.line_len_utf16(line));
+        let position = Position::new(line, character);
+        if set
+            .items()
+            .iter()
+            .all(|existing| existing.active != position)
+        {
+            set.add(Selection::cursor(position));
+        }
+    }
+    set
+}
+
 pub fn insert_at_cursors(buf: &mut TextBuffer, cursors: &CursorSet, text: &str) -> CursorSet {
     let edits: Vec<TextEdit> = cursors
         .items()
@@ -257,6 +280,37 @@ mod tests {
 
     fn cursor(line: u32, ch: u32) -> CursorSet {
         CursorSet::single(Selection::cursor(Position::new(line, ch)))
+    }
+
+    #[test]
+    fn add_cursor_keeps_the_column_and_clamps_to_short_lines() {
+        let buf = TextBuffer::new("long line\nab\nc");
+        let at = |set: &CursorSet, line: u32, character: u32| {
+            set.items()
+                .iter()
+                .any(|selection| selection.active == Position::new(line, character))
+        };
+        let set = add_cursor(&buf, &cursor(0, 8), 1);
+        assert_eq!(set.len(), 2);
+        assert!(at(&set, 1, 2), "short line clamps the column");
+        let set = add_cursor(&buf, &set, 1);
+        assert_eq!(set.len(), 3);
+        assert!(at(&set, 2, 1));
+        let set = add_cursor(&buf, &set, 1);
+        assert_eq!(set.len(), 3, "no cursor past the last line");
+    }
+
+    #[test]
+    fn add_cursor_above_stops_at_the_first_line() {
+        let buf = TextBuffer::new("a\nb");
+        let set = add_cursor(&buf, &cursor(0, 0), -1);
+        assert_eq!(set.len(), 1);
+        let set = add_cursor(&buf, &cursor(1, 0), -1);
+        assert_eq!(set.len(), 2);
+        assert!(set
+            .items()
+            .iter()
+            .any(|selection| selection.active == Position::new(0, 0)));
     }
 
     #[test]

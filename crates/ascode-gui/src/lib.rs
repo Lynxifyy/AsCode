@@ -873,6 +873,7 @@ pub struct EditorApp {
     caret_char: usize,
     caret_screen: Option<egui::Rect>,
     pending_caret: Option<usize>,
+    pending_selection: Option<(usize, usize)>,
     /// Query the last `workspace/symbol` request carried, so the palette does
     /// not ask the same question twice.
     symbol_query: Option<String>,
@@ -1145,6 +1146,7 @@ impl EditorApp {
             caret_char: 0,
             caret_screen: None,
             pending_caret: None,
+            pending_selection: None,
             symbol_query: None,
             pending_accept: None,
             text_changed: false,
@@ -1681,6 +1683,8 @@ impl EditorApp {
             "editor.action.nextMatchFindAction" => self.find_step(1),
             "editor.action.previousMatchFindAction" => self.find_step(-1),
             "editor.action.addSelectionToNextFindMatch" => self.select_next_occurrence(),
+            "editor.action.insertCursorBelow" => self.add_cursor(1),
+            "editor.action.insertCursorAbove" => self.add_cursor(-1),
             other => self.status = format!("Command not wired to the UI yet: {other}"),
         }
         let _ = font_size;
@@ -1694,18 +1698,21 @@ impl EditorApp {
             doc.text = doc.buffer.text();
             doc.dirty = true;
             doc.rehighlight();
-            let position = doc.buffer.cursors().primary().active;
+            let primary = doc.buffer.cursors().primary();
+            let position = primary.active;
+            let anchor = primary.anchor;
             caret = Some((
                 caret_of(&doc.text, position.line, position.character),
+                caret_of(&doc.text, anchor.line, anchor.character),
                 position,
             ));
         }
         self.needs_job = true;
         self.lsp_dirty = true;
         self.lsp_change_at = Some(std::time::Instant::now());
-        if let Some((index, position)) = caret {
-            self.caret_char = index;
-            self.pending_caret = Some(index);
+        if let Some((active, anchor, position)) = caret {
+            self.caret_char = active;
+            self.pending_selection = Some((anchor, active));
             self.cursor = position;
         }
     }
@@ -2371,9 +2378,8 @@ impl EditorApp {
                     self.needs_job = true;
                 }
             }
-            "selection.cursorUp" | "selection.cursorDown" => {
-                self.status = "Multiple cursors come from Ctrl+D or Ctrl+Alt+Up/Down".into()
-            }
+            "selection.cursorUp" => self.add_cursor(-1),
+            "selection.cursorDown" => self.add_cursor(1),
             "help.welcome" => {
                 self.welcome_tab = true;
                 self.show_welcome = true;
@@ -5023,14 +5029,22 @@ impl EditorApp {
         let was_caret = self.caret_char;
         let mut applied = None;
         if active {
-            if let Some(at) = self.pending_caret.take() {
+            let pending = match self.pending_selection.take() {
+                Some(selection) => {
+                    self.pending_caret = None;
+                    Some(selection)
+                }
+                None => self.pending_caret.take().map(|at| (at, at)),
+            };
+            if let Some((anchor, at)) = pending {
                 if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
                 {
-                    state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::one(
+                    state.cursor.set_char_range(Some(
+                        egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(anchor),
                             egui::text::CCursor::new(at),
-                        )));
+                        ),
+                    ));
                     state.store(ui.ctx(), id);
                 }
                 applied = Some(at);
@@ -5267,14 +5281,7 @@ impl EditorApp {
             return;
         };
         if indent != 0 {
-            let typed =
-                editing::indent_line(&doc.text, caret, indent, tab_size, use_spaces);
-            doc.text = typed.text;
-            doc.dirty = true;
-            doc.sync_from_editor();
-            self.needs_job = true;
-            self.pending_caret = Some(typed.caret);
-            self.caret_char = typed.caret;
+            self.indent_cursors(indent, tab_size, use_spaces);
             return;
         }
         if multi {
@@ -5334,6 +5341,90 @@ impl EditorApp {
         self.needs_job = true;
         self.pending_caret = Some(typed.caret);
         self.caret_char = typed.caret;
+    }
+
+    /// Ctrl+Alt+Up/Down: one more cursor on the line above or below.
+    fn add_cursor(&mut self, delta: i32) {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let cursors = doc.buffer.cursors().clone();
+        let next = ops::add_cursor(&doc.buffer, &cursors, delta);
+        let primary = next.primary();
+        doc.buffer.set_cursors(next);
+        let active = caret_of(&doc.text, primary.active.line, primary.active.character);
+        let anchor = caret_of(&doc.text, primary.anchor.line, primary.anchor.character);
+        self.caret_char = active;
+        self.pending_selection = Some((anchor, active));
+        self.cursor = primary.active;
+    }
+
+    /// Tab and Shift+Tab: every line a cursor touches moves one level, so a
+    /// selection indents as a block instead of only the line under the caret.
+    fn indent_cursors(&mut self, delta: i32, tab_size: u32, use_spaces: bool) {
+        let active = self.active;
+        let Some(doc) = self.open.get_mut(active) else {
+            return;
+        };
+        let ranges: Vec<(usize, usize)> = doc
+            .buffer
+            .cursors()
+            .items()
+            .iter()
+            .map(|selection| {
+                (
+                    caret_of(&doc.text, selection.start().line, selection.start().character),
+                    caret_of(&doc.text, selection.end().line, selection.end().character),
+                )
+            })
+            .collect();
+        if ranges.is_empty() {
+            return;
+        }
+        let mut edits = Vec::new();
+        let mut ranges_after = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let (line_edits, after) =
+                editing::indent_selection(&doc.text, start, end, delta, tab_size, use_spaces);
+            edits.extend(line_edits);
+            ranges_after.push(after);
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+        let text_edits: Vec<ascode_text::TextEdit> = edits
+            .iter()
+            .map(|edit| {
+                ascode_text::TextEdit::replace(
+                    Range::new(
+                        doc.buffer.position_at(byte_of(&doc.text, edit.start)),
+                        doc.buffer.position_at(byte_of(&doc.text, edit.end)),
+                    ),
+                    &edit.text,
+                )
+            })
+            .collect();
+        let selections: Vec<Selection> = ranges_after
+            .iter()
+            .map(|(start, end)| {
+                Selection::new(
+                    doc.buffer.position_at(byte_of(&doc.text, *start)),
+                    doc.buffer.position_at(byte_of(&doc.text, *end)),
+                )
+            })
+            .collect();
+        if text_edits.is_empty() {
+            return;
+        }
+        if doc.buffer.type_edits(text_edits).is_err() {
+            return;
+        }
+        let primary = doc
+            .buffer
+            .cursors()
+            .primary_index()
+            .min(selections.len().saturating_sub(1));
+        doc.buffer
+            .set_cursors(CursorSet::new(selections, primary));
+        self.after_buffer_edit(active);
     }
 
     fn apply_completion(&mut self, index: usize) {

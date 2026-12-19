@@ -274,48 +274,93 @@ pub fn type_at_cursors(
     (edits, carets)
 }
 
-/// Indent (`delta` +1) or outdent (`-1`) the line holding `caret`.
-pub fn indent_line(
+/// Indent or outdent every line a selection touches, the way VS Code's Tab
+/// and Shift+Tab behave once more than one line is selected.
+///
+/// Returns the edits (sorted by position) and the selection to leave behind:
+/// the same span, moved by however many characters the indent changed above
+/// it. Blank lines are left alone so a selection does not creep downwards.
+pub fn indent_selection(
     text: &str,
-    caret: usize,
+    start: usize,
+    end: usize,
     delta: i32,
     tab_size: u32,
     use_spaces: bool,
-) -> Typing {
+) -> (Vec<TypedEdit>, (usize, usize)) {
     let chars: Vec<char> = text.chars().collect();
-    let caret = caret.min(chars.len());
-    let line_start = chars[..caret]
+    let (start, end) = (start.min(chars.len()), end.min(chars.len()));
+    let (start, end) = if start <= end { (start, end) } else { (end, start) };
+    let mut edits = Vec::new();
+    let mut shift_start = 0isize;
+    let mut shift_end = 0isize;
+    let mut line_start = chars[..start]
         .iter()
         .rposition(|c| *c == '\n')
         .map(|at| at + 1)
         .unwrap_or(0);
-    let mut new = String::with_capacity(text.len() + 8);
-    if delta >= 0 {
-        let unit = indent_unit(tab_size, use_spaces);
-        new.extend(chars[..line_start].iter());
-        new.push_str(&unit);
-        new.extend(chars[line_start..].iter());
-        return Typing {
-            text: new,
-            caret: caret + unit.chars().count(),
-        };
-    }
-    // Outdent: drop one tab, or as many spaces as one indent level.
-    let mut removed = 0;
-    if chars.get(line_start) == Some(&'\t') {
-        removed = 1;
-    } else {
-        let limit = tab_size.max(1) as usize;
-        while removed < limit && chars.get(line_start + removed) == Some(&' ') {
-            removed += 1;
+    loop {
+        let line_end = chars[line_start..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map(|at| line_start + at)
+            .unwrap_or(chars.len());
+        let blank = chars[line_start..line_end]
+            .iter()
+            .all(|c| *c == ' ' || *c == '\t');
+        if !blank {
+            if delta >= 0 {
+                let unit = indent_unit(tab_size, use_spaces);
+                let width = unit.chars().count() as isize;
+                edits.push(TypedEdit {
+                    start: line_start,
+                    end: line_start,
+                    text: unit,
+                });
+                shift_end += width;
+                if line_start <= start {
+                    shift_start += width;
+                }
+            } else {
+                let removed = outdent_width(&chars, line_start, tab_size);
+                if removed > 0 {
+                    edits.push(TypedEdit {
+                        start: line_start,
+                        end: line_start + removed,
+                        text: String::new(),
+                    });
+                    shift_end -= removed as isize;
+                    if line_start <= start {
+                        shift_start -= removed as isize;
+                    }
+                }
+            }
         }
+        if line_end >= chars.len() || line_end + 1 >= end {
+            break;
+        }
+        line_start = line_end + 1;
     }
-    new.extend(chars[..line_start].iter());
-    new.extend(chars[line_start + removed..].iter());
-    Typing {
-        text: new,
-        caret: caret.saturating_sub(removed).max(line_start),
+    let grown: isize = edits
+        .iter()
+        .map(|edit| edit.text.chars().count() as isize - (edit.end - edit.start) as isize)
+        .sum();
+    let new_len = (chars.len() as isize + grown).max(0) as usize;
+    let moved = |at: usize, shift: isize| ((at as isize + shift).max(0) as usize).min(new_len);
+    (edits, (moved(start, shift_start), moved(end, shift_end)))
+}
+
+/// How many characters one outdent removes from the line starting at `at`.
+fn outdent_width(chars: &[char], at: usize, tab_size: u32) -> usize {
+    if chars.get(at) == Some(&'\t') {
+        return 1;
     }
+    let limit = tab_size.max(1) as usize;
+    let mut removed = 0;
+    while removed < limit && chars.get(at + removed) == Some(&' ') {
+        removed += 1;
+    }
+    removed
 }
 
 /// Whether typing `open` at `caret` should insert the pair.
@@ -775,22 +820,51 @@ mod tests {
         assert_eq!(typed.caret, 4);
     }
 
+    fn indented(text: &str, start: usize, end: usize, delta: i32, spaces: bool) -> (String, (usize, usize)) {
+        let (edits, after) = indent_selection(text, start, end, delta, 4, spaces);
+        let mut out: Vec<char> = text.chars().collect();
+        for edit in edits.iter().rev() {
+            out.splice(edit.start..edit.end, edit.text.chars());
+        }
+        (out.into_iter().collect(), after)
+    }
+
     #[test]
     fn tab_indents_with_spaces_and_shift_tab_outdents() {
-        let typed = indent_line("let x = 1;", 0, 1, 4, true);
-        assert_eq!(typed.text, "    let x = 1;");
-        assert_eq!(typed.caret, 4);
-        let back = indent_line(&typed.text, typed.caret, -1, 4, true);
-        assert_eq!(back.text, "let x = 1;");
-        assert_eq!(back.caret, 0);
+        let (text, after) = indented("let x = 1;", 0, 0, 1, true);
+        assert_eq!(text, "    let x = 1;");
+        assert_eq!(after, (4, 4));
+        let (back, after) = indented(&text, after.0, after.1, -1, true);
+        assert_eq!(back, "let x = 1;");
+        assert_eq!(after, (0, 0));
     }
 
     #[test]
     fn tab_uses_a_real_tab_when_spaces_are_off() {
-        let typed = indent_line("x", 0, 1, 4, false);
-        assert_eq!(typed.text, "\tx");
-        assert_eq!(typed.caret, 1);
-        assert_eq!(indent_line(&typed.text, 1, -1, 4, false).text, "x");
+        let (text, after) = indented("x", 0, 0, 1, false);
+        assert_eq!(text, "\tx");
+        assert_eq!(after, (1, 1));
+        assert_eq!(indented(&text, 1, 1, -1, false).0, "x");
+    }
+
+    #[test]
+    fn tab_indents_every_selected_line_and_skips_blank_ones() {
+        let text = "one\ntwo\n\nthree";
+        let (out, after) = indented(text, 0, 12, 1, true);
+        assert_eq!(out, "    one\n    two\n\n    three");
+        assert_eq!(after, (4, 24));
+        let (back, after) = indented(&out, after.0, after.1, -1, true);
+        assert_eq!(back, text);
+        assert_eq!(after, (0, 12));
+    }
+
+    #[test]
+    fn a_selection_ending_at_a_line_start_does_not_touch_that_line() {
+        let text = "one\ntwo\nthree";
+        let (out, _) = indented(text, 0, 4, 1, true);
+        assert_eq!(out, "    one\ntwo\nthree");
+        let (out, _) = indented(text, 0, 5, 1, true);
+        assert_eq!(out, "    one\n    two\nthree");
     }
 
     #[test]

@@ -486,6 +486,16 @@ impl Keymap {
                 Some("editorFocus"),
             ),
             (
+                "ctrl+alt+down",
+                "editor.action.insertCursorBelow",
+                Some("editorFocus"),
+            ),
+            (
+                "ctrl+alt+up",
+                "editor.action.insertCursorAbove",
+                Some("editorFocus"),
+            ),
+            (
                 "ctrl+shift+k",
                 "editor.action.deleteLines",
                 Some("editorFocus"),
