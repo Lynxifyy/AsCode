@@ -9,5 +9,7 @@ authors = ["Lynxifyy <Lynxifyy@proton.me>"]
 repository = "https://github.com/Lynxifyy/AsCode"
 
 [dependencies]
+ascode-platform = { path = "../ascode-platform" }
 ascode-text = { path = "../ascode-text" }
+notify = "8"
 serde_json = { workspace = true }

@@ -67,15 +67,23 @@ from `cargo xtask parity`.
 
 ## Upstream replacement ratio
 
-Measured with `cargo xtask parity`:
+Measured with `cargo xtask parity` (regenerate the table below with
+`cargo xtask parity --markdown`):
 
 | Area | Upstream LOC | AsCode Rust LOC | Ratio |
 |---|---:|---:|---:|
-| `src/vs/base` | 184,020 | 1,885 | 1.02% |
-| `src/vs/editor` | 306,386 | 1,437 | 0.47% |
-| `src/vs/platform` | 1,264,441 | 1,457 | 0.12% |
-| `src/vs/workbench` | 2,606,017 | 1,609 | 0.06% |
-| **total** | **4,360,864** | **6,388** | **0.15%** |
+| `src/vs/base` | 184,020 | 2,973 | 1.62% |
+| `src/vs/editor` | 306,386 | 3,169 | 1.03% |
+| `src/vs/platform` | 1,264,441 | 3,346 | 0.26% |
+| `src/vs/workbench` | 2,606,017 | 22,650 | 0.87% |
+| **total** | **4,360,864** | **32,138** | **0.74%** |
+
+Every crate belongs to exactly one area, so no line is counted twice or
+dropped; `ascode-gui` (which carries both editor rendering and the workbench)
+is attributed to `workbench`. Tooling crates (`ascode-cli`, `ascode-testing`,
+1,128 lines) are excluded from the ratio and reported apart, for 33,266 lines
+across `crates/` in total. Earlier revisions of this table counted only
+`base`/`editor`/`platform` crates and showed 6,388 lines.
 
 The 96.2% target applies to the *composition* of this repository (Rust versus
 other languages), which is currently 100%. Feature parity is the table above,

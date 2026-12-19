@@ -3,6 +3,12 @@
 //! Desktop uses the XDG/macOS/Windows conventions; Android maps both storage
 //! modes onto the app sandbox because scoped storage forbids arbitrary paths.
 
+pub mod events;
+pub mod fs;
+
+pub use events::{EventBus, WorkspaceEvent};
+pub use fs::{FileMeta, FileSystem, FsEntry, LocalFs};
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

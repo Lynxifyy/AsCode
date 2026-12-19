@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use ascode_text::TextBuffer;
 
 pub mod projects;
+pub mod watch;
 pub use projects::{Folder, ProjectInfo, RecentProjects, WorkspaceFile};
+pub use watch::{is_ignored, WorkspaceWatcher};
 
 #[derive(Debug)]
 pub struct Document {

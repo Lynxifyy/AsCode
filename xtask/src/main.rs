@@ -13,10 +13,10 @@ fn main() {
     let task = args.next().unwrap_or_else(|| "help".to_string());
     let code = match task.as_str() {
         "loc" => loc(),
-        "parity" => parity(),
+        "parity" => parity(&args.collect::<Vec<_>>()),
         "android" => android(),
         "help" | "--help" | "-h" => {
-            println!("cargo xtask <task>\n\n  loc      enforce the {RUST_SHARE_TARGET}% Rust share gate\n  parity   compare Rust crates against the vendored vscode reference\n  android  print the Android build commands");
+            println!("cargo xtask <task>\n\n  loc      enforce the {RUST_SHARE_TARGET}% Rust share gate\n  parity [--markdown]  compare Rust crates against the vendored vscode reference\n  android  print the Android build commands");
             0
         }
         other => {
@@ -127,13 +127,13 @@ fn visit(dir: &Path, f: &mut impl FnMut(&Path)) {
 }
 
 /// Areas of VS Code (upstream LOC) mapped to the AsCode crates that cover them.
+///
+/// Ownership is exclusive: every crate appears in exactly one area, so no line
+/// is counted twice and none is silently dropped. `ascode-gui` carries both the
+/// editor rendering and the workbench, and is attributed to the workbench.
 const AREAS: &[(&str, &str, &[&str])] = &[
     ("base", "src/vs/base", &["ascode-text", "ascode-platform"]),
-    (
-        "editor",
-        "src/vs/editor",
-        &["ascode-ui", "ascode-text", "ascode-syntax"],
-    ),
+    ("editor", "src/vs/editor", &["ascode-ui", "ascode-syntax"]),
     (
         "platform",
         "src/vs/platform",
@@ -141,15 +141,16 @@ const AREAS: &[(&str, &str, &[&str])] = &[
             "ascode-config",
             "ascode-lsp",
             "ascode-terminal",
-            "ascode-ext",
-            "ascode-platform",
+            "ascode-auth",
+            "ascode-android",
         ],
     ),
     (
         "workbench",
         "src/vs/workbench",
         &[
-            "ascode-ui",
+            "ascode-gui",
+            "ascode-scm",
             "ascode-commands",
             "ascode-keymap",
             "ascode-workspace",
@@ -158,40 +159,67 @@ const AREAS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-fn parity() -> i32 {
+/// Crates that are tooling rather than a VS Code surface. Reported apart so the
+/// mapped ratio stays comparable with upstream and nothing is hidden.
+const TOOLING: &[&str] = &["ascode-cli", "ascode-testing"];
+
+fn parity(args: &[String]) -> i32 {
+    let markdown = args.iter().any(|a| a == "--markdown");
     let root = root();
     let reference = root.join("reference/vscode");
     if !reference.is_dir() {
         eprintln!("reference/vscode is missing; clone it with:\n  git clone --depth 1 https://github.com/microsoft/vscode reference/vscode");
         return 1;
     }
-    let mut our: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut by_crate: BTreeMap<String, usize> = BTreeMap::new();
     visit(&root.join("crates"), &mut |path| {
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             return;
         }
-        let crate_name = path
+        let Some(crate_name) = path
             .components()
             .map(|c| c.as_os_str().to_string_lossy().to_string())
             .find(|c| c.starts_with("ascode-"))
-            .unwrap_or_default();
+        else {
+            return;
+        };
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Some(key) = AREAS
-                .iter()
-                .find(|(_, _, crates)| crates.contains(&crate_name.as_str()))
-                .map(|(name, _, _)| *name)
-            {
-                *our.entry(key).or_default() += text.lines().count();
-            }
+            *by_crate.entry(crate_name).or_default() += text.lines().count();
         }
     });
 
-    println!(
-        "{:<10} {:>12} {:>10} {:>9}",
-        "area", "vscode LOC", "rust LOC", "ratio"
-    );
+    let mut unclassified: Vec<&str> = by_crate
+        .keys()
+        .map(String::as_str)
+        .filter(|name| {
+            !TOOLING.contains(name) && !AREAS.iter().any(|(_, _, crates)| crates.contains(name))
+        })
+        .collect();
+    unclassified.sort_unstable();
+    if !unclassified.is_empty() {
+        eprintln!(
+            "parity: these crates are in neither AREAS nor TOOLING, so their lines are not \
+             counted anywhere: {unclassified:?}"
+        );
+        return 1;
+    }
+
+    let area_loc = |area: &str| -> usize {
+        AREAS
+            .iter()
+            .find(|(name, _, _)| *name == area)
+            .map(|(_, _, crates)| {
+                crates
+                    .iter()
+                    .map(|c| by_crate.get(*c).copied().unwrap_or(0))
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+
     let mut upstream_total = 0usize;
     let mut ours_total = 0usize;
+    let mut rows: Vec<(String, usize, usize)> = Vec::new();
     for (name, dir, _) in AREAS {
         let mut upstream = 0usize;
         visit(&reference.join(dir), &mut |path| {
@@ -204,25 +232,66 @@ fn parity() -> i32 {
                 }
             }
         });
-        let ours = our.get(name).copied().unwrap_or(0);
+        let ours = area_loc(name);
         upstream_total += upstream;
         ours_total += ours;
-        let ratio = if upstream == 0 {
+        rows.push((name.to_string(), upstream, ours));
+    }
+
+    let ratio = |upstream: usize, ours: usize| -> f64 {
+        if upstream == 0 {
             0.0
         } else {
-            ours as f64 * 100.0 / upstream as f64
-        };
+            (ours as f64 * 100.0 / upstream as f64).min(999.0)
+        }
+    };
+
+    if markdown {
+        println!("| Area | Upstream LOC | AsCode Rust LOC | Ratio |");
+        println!("|---|---:|---:|---:|");
+        for (name, upstream, ours) in &rows {
+            println!(
+                "| `src/vs/{name}` | {upstream} | {ours} | {:.2}% |",
+                ratio(*upstream, *ours)
+            );
+        }
         println!(
-            "{:<10} {:>12} {:>10} {:>8.2}%",
+            "| **total** | **{upstream_total}** | **{ours_total}** | **{:.2}%** |",
+            ratio(upstream_total, ours_total)
+        );
+        return 0;
+    }
+
+    println!(
+        "{:<12} {:>12} {:>10} {:>9}",
+        "area", "vscode LOC", "rust LOC", "ratio"
+    );
+    for (name, upstream, ours) in &rows {
+        println!(
+            "{:<12} {:>12} {:>10} {:>8.2}%",
             name,
             upstream,
             ours,
-            ratio.min(999.0)
+            ratio(*upstream, *ours)
         );
     }
+    let tooling: usize = TOOLING
+        .iter()
+        .map(|c| by_crate.get(*c).copied().unwrap_or(0))
+        .sum();
+    let all: usize = by_crate.values().sum();
+    println!(
+        "\n{:<12} {:>12} {:>10} {:>8.2}%",
+        "mapped",
+        upstream_total,
+        ours_total,
+        ratio(upstream_total, ours_total)
+    );
+    println!("{:<12} {:>12} {:>10}", "tooling", "-", tooling);
+    println!("{:<12} {:>12} {:>10}", "all crates", "-", all);
     println!(
         "\nLOC ratio against upstream: {:.2}% ({} of {} upstream lines replaced by Rust)",
-        ours_total as f64 * 100.0 / upstream_total.max(1) as f64,
+        ratio(upstream_total, ours_total),
         ours_total,
         upstream_total
     );

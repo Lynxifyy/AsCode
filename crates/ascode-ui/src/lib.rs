@@ -236,6 +236,14 @@ impl Tabs {
         }
     }
 
+    /// Point a tab at a new path after an on-disk rename.
+    pub fn retitle(&mut self, uri: &str, new_uri: &str, new_title: &str) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.uri == uri) {
+            tab.uri = new_uri.to_string();
+            tab.title = new_title.to_string();
+        }
+    }
+
     pub fn mark_dirty(&mut self, uri: &str, dirty: bool) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.uri == uri) {
             tab.dirty = dirty;

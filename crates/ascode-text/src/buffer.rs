@@ -38,7 +38,25 @@ pub struct TextBuffer {
     saved_version: u64,
     cursors: CursorSet,
     undo: UndoStack,
+    changes: Vec<ChangeEvent>,
 }
+
+/// One mutation, described in the versions before and after it so consumers can
+/// react without diffing: incremental LSP sync, git gutter, folding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeEvent {
+    /// Version this event produces.
+    pub version: u64,
+    /// Span of the previous version that was replaced.
+    pub range: Range,
+    /// Span the inserted text occupies in this version.
+    pub new_range: Range,
+    pub removed: String,
+    pub inserted: String,
+}
+
+/// Keep the change log bounded; consumers drain it every frame.
+const MAX_PENDING_CHANGES: usize = 1024;
 
 impl TextBuffer {
     pub fn new(text: &str) -> Self {
@@ -49,6 +67,7 @@ impl TextBuffer {
             saved_version: 1,
             cursors: CursorSet::default(),
             undo: UndoStack::default(),
+            changes: Vec::new(),
         }
     }
 
@@ -81,9 +100,18 @@ impl TextBuffer {
             Eol::Lf => text.replace("\r\n", "\n"),
             Eol::Crlf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
         };
+        let old_end = self.position_at(self.len_bytes());
+        let removed = self.text();
         self.rope = Rope::new(&normalized);
         self.eol = eol;
         self.bump();
+        let new_end = self.position_at(self.len_bytes());
+        self.record_change(
+            Range::new(Position::ZERO, old_end),
+            Range::new(Position::ZERO, new_end),
+            removed,
+            self.text(),
+        );
     }
 
     pub fn line_count(&self) -> u32 {
@@ -131,6 +159,27 @@ impl TextBuffer {
         self.cursors = cursors;
     }
 
+    /// Changes since the last `take_changes`, oldest first.
+    pub fn changes(&self) -> &[ChangeEvent] {
+        &self.changes
+    }
+
+    /// Drain the pending changes. Callers that mirror the document elsewhere
+    /// (language servers, the gutter) call this once per frame.
+    pub fn take_changes(&mut self) -> Vec<ChangeEvent> {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// Hash of a line without its terminator, for gutter and minimap diffs.
+    pub fn line_hash(&self, line: u32) -> u64 {
+        self.rope.line_hash(line as usize)
+    }
+
+    /// Hash of every line in document order.
+    pub fn line_hashes(&self) -> Vec<u64> {
+        self.rope.line_hashes()
+    }
+
     pub fn undo_len(&self) -> usize {
         self.undo.undo_len()
     }
@@ -147,11 +196,34 @@ impl TextBuffer {
         self.version += 1;
     }
 
+    fn record_change(&mut self, range: Range, new_range: Range, removed: String, inserted: String) {
+        if removed.is_empty() && inserted.is_empty() {
+            return;
+        }
+        self.changes.push(ChangeEvent {
+            version: self.version,
+            range,
+            new_range,
+            removed,
+            inserted,
+        });
+        if self.changes.len() > MAX_PENDING_CHANGES {
+            self.changes.drain(..MAX_PENDING_CHANGES / 2);
+        }
+    }
+
     /// Insert text at `pos`, translating `\n` to the document's line ending.
     pub fn insert(&mut self, pos: Position, text: &str) -> AppliedEdit {
         let text = self.prepare_text(text);
         let before = self.cursors.clone();
         let edit = self.apply_single(pos, &text);
+        let new_end = self.position_at(edit.start + text.len());
+        self.record_change(
+            Range::new(pos, pos),
+            Range::new(pos, new_end),
+            String::new(),
+            text.clone(),
+        );
         self.record(vec![edit.clone()], before, true);
         edit
     }
@@ -166,6 +238,13 @@ impl TextBuffer {
         self.rope.remove(start, end);
         self.rope.insert(start, &text);
         self.bump();
+        let new_end = self.position_at(start + text.len());
+        self.record_change(
+            range,
+            Range::new(range.start, new_end),
+            removed.clone(),
+            text.clone(),
+        );
         let edit = AppliedEdit {
             start,
             removed,
@@ -189,10 +268,13 @@ impl TextBuffer {
         let start = start.min(self.len_bytes());
         let end = end.min(self.len_bytes()).max(start);
         let before = self.cursors.clone();
+        let old_range = Range::new(self.position_at(start), self.position_at(end));
         let removed = self.rope.slice(start, end).into_owned();
         self.rope.remove(start, end);
         self.rope.insert(start, text);
         self.bump();
+        let new_range = Range::new(old_range.start, self.position_at(start + text.len()));
+        self.record_change(old_range, new_range, removed.clone(), text.to_string());
         let edit = AppliedEdit {
             start,
             removed,
@@ -239,6 +321,22 @@ impl TextBuffer {
             let end = self.offset_at(edit.range.end);
             resolved.push((start, end, edit.text.clone()));
         }
+        // One event for the batch: it covers the whole span the edits touch,
+        // which is what an incremental sync consumer needs and is exact even
+        // though the edits themselves are applied bottom-up.
+        let span = resolved
+            .first()
+            .map(|(start, _, _)| *start)
+            .zip(resolved.last().map(|(_, end, _)| *end));
+        let span_before = span.map(|(start, end)| {
+            (
+                start,
+                end,
+                self.position_at(start),
+                self.position_at(end),
+                self.slice(start, end),
+            )
+        });
         let mut applied = Vec::with_capacity(resolved.len());
         for (start, end, text) in resolved.into_iter().rev() {
             let removed = self.rope.slice(start, end).into_owned();
@@ -253,6 +351,16 @@ impl TextBuffer {
         applied.reverse();
         if !applied.iter().all(|e| e.is_empty()) {
             self.bump();
+            if let Some((start, end, start_pos, end_pos, removed)) = span_before {
+                let delta: i64 = applied
+                    .iter()
+                    .map(|e| e.inserted.len() as i64 - e.removed.len() as i64)
+                    .sum();
+                let new_end = (end as i64 + delta).max(0) as usize;
+                let inserted = self.slice(start, new_end);
+                let new_range = Range::new(start_pos, self.position_at(new_end));
+                self.record_change(Range::new(start_pos, end_pos), new_range, removed, inserted);
+            }
             self.record(applied.clone(), before, false);
         }
         Ok(applied)
@@ -294,6 +402,23 @@ impl TextBuffer {
 
     pub fn undo(&mut self) -> Option<Transaction> {
         let transaction = self.undo.undo()?;
+        // Undo removes what the transaction inserted, so the span is measured
+        // against the inserted text in the current document.
+        let span = transaction
+            .edits
+            .iter()
+            .map(|e| e.start)
+            .min()
+            .zip(transaction.edits.iter().map(|e| e.end()).max());
+        let before = span.map(|(start, end)| {
+            (
+                start,
+                end,
+                self.position_at(start),
+                self.position_at(end),
+                self.slice(start, end),
+            )
+        });
         for edit in transaction.edits.iter().rev() {
             let inverse = edit.inverse();
             self.rope.remove(inverse.start, inverse.removed_end());
@@ -301,17 +426,54 @@ impl TextBuffer {
         }
         self.cursors = transaction.selection_before.clone();
         self.bump();
+        if let Some((start, end, start_pos, end_pos, removed)) = before {
+            let delta: i64 = transaction
+                .edits
+                .iter()
+                .map(|e| e.removed.len() as i64 - e.inserted.len() as i64)
+                .sum();
+            let new_end = (end as i64 + delta).max(0) as usize;
+            let inserted = self.slice(start, new_end);
+            let new_range = Range::new(start_pos, self.position_at(new_end));
+            self.record_change(Range::new(start_pos, end_pos), new_range, removed, inserted);
+        }
         Some(transaction)
     }
 
     pub fn redo(&mut self) -> Option<Transaction> {
         let transaction = self.undo.redo()?;
+        let span = transaction
+            .edits
+            .iter()
+            .map(|e| e.start)
+            .min()
+            .zip(transaction.edits.iter().map(|e| e.removed_end()).max());
+        let before = span.map(|(start, end)| {
+            (
+                start,
+                end,
+                self.position_at(start),
+                self.position_at(end),
+                self.slice(start, end),
+            )
+        });
         for edit in &transaction.edits {
             self.rope.remove(edit.start, edit.removed_end());
             self.rope.insert(edit.start, &edit.inserted);
         }
         self.cursors = transaction.selection_after.clone();
         self.bump();
+        if let Some((start, end, start_pos, end_pos, removed)) = before {
+            let delta: i64 = transaction
+                .edits
+                .iter()
+                .map(|e| e.inserted.len() as i64 - e.removed.len() as i64)
+                .sum();
+            let new_end = (end as i64 + delta).max(0) as usize;
+            let inserted = self.slice(start, new_end);
+            let new_range = Range::new(start_pos, self.position_at(new_end));
+            self.record_change(Range::new(start_pos, end_pos), new_range, removed, inserted);
+        }
         Some(transaction)
     }
 
@@ -471,6 +633,140 @@ mod tests {
         buf.set_eol(Eol::Crlf);
         assert_eq!(buf.text(), "a\r\nb\r\n");
         assert_eq!(buf.line(0), "a");
+    }
+
+    #[test]
+    fn insert_reports_a_change_that_replays_exactly() {
+        let mut buf = TextBuffer::new("hello world");
+        buf.insert(Position::new(0, 5), ", there");
+        let changes = buf.take_changes();
+        assert_eq!(changes.len(), 1);
+        let change = &changes[0];
+        assert_eq!(change.version, buf.version());
+        assert_eq!(
+            change.range,
+            Range::new(Position::new(0, 5), Position::new(0, 5))
+        );
+        assert_eq!(change.removed, "");
+        assert_eq!(change.inserted, ", there");
+        assert_eq!(
+            change.new_range,
+            Range::new(Position::new(0, 5), Position::new(0, 12))
+        );
+        assert_eq!(replay("hello world", &changes), buf.text());
+    }
+
+    #[test]
+    fn replace_reports_both_sides_of_the_change() {
+        let mut buf = TextBuffer::new("alpha beta");
+        buf.replace(
+            Range::new(Position::new(0, 0), Position::new(0, 5)),
+            "omega",
+        );
+        let changes = buf.take_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].removed, "alpha");
+        assert_eq!(changes[0].inserted, "omega");
+        assert_eq!(
+            changes[0].new_range,
+            Range::new(Position::new(0, 0), Position::new(0, 5))
+        );
+        assert_eq!(replay("alpha beta", &changes), buf.text());
+    }
+
+    #[test]
+    fn multi_line_change_reports_line_aware_ranges() {
+        let mut buf = TextBuffer::new("one\ntwo\nthree");
+        buf.replace(Range::new(Position::new(0, 1), Position::new(2, 2)), "X\nY");
+        let change = &buf.take_changes()[0];
+        assert_eq!(change.range.start, Position::new(0, 1));
+        assert_eq!(change.range.end, Position::new(2, 2));
+        assert_eq!(change.inserted, "X\nY");
+        assert_eq!(change.new_range.end, Position::new(1, 1));
+        assert_eq!(buf.text(), "oX\nYree");
+        assert_eq!(
+            replay("one\ntwo\nthree", std::slice::from_ref(change)),
+            buf.text()
+        );
+    }
+
+    #[test]
+    fn batched_edits_report_one_replayable_change() {
+        let mut buf = TextBuffer::new("one two three");
+        let edits = vec![
+            TextEdit::replace(Range::new(Position::new(0, 0), Position::new(0, 3)), "1"),
+            TextEdit::replace(Range::new(Position::new(0, 8), Position::new(0, 13)), "3"),
+        ];
+        buf.apply_edits(edits).unwrap();
+        let changes = buf.take_changes();
+        assert_eq!(changes.len(), 1, "a batch must stay one change");
+        assert_eq!(replay("one two three", &changes), "1 two 3");
+        assert_eq!(changes[0].removed, "one two three");
+        assert_eq!(changes[0].inserted, "1 two 3");
+    }
+
+    #[test]
+    fn undo_and_redo_report_changes() {
+        let mut buf = TextBuffer::new("hello");
+        buf.insert(Position::new(0, 5), " world");
+        buf.take_changes();
+        buf.undo().unwrap();
+        let undone = buf.take_changes();
+        assert_eq!(undone.len(), 1);
+        assert_eq!(undone[0].removed, " world");
+        assert_eq!(undone[0].inserted, "");
+        assert_eq!(replay("hello world", &undone), buf.text());
+        buf.redo().unwrap();
+        let redone = buf.take_changes();
+        assert_eq!(replay("hello", &redone), buf.text());
+        assert_eq!(buf.text(), "hello world");
+    }
+
+    #[test]
+    fn typing_coalesces_into_one_undo_step_but_reports_every_change() {
+        let mut buf = TextBuffer::new("");
+        for ch in "abc".chars() {
+            let end = buf.position_at(buf.len_bytes());
+            buf.set_cursors(CursorSet::single(Selection::cursor(end)));
+            buf.insert(end, &ch.to_string());
+        }
+        let changes = buf.take_changes();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(replay("", &changes), "abc");
+        assert_eq!(buf.undo_len(), 1);
+    }
+
+    /// Apply each change to a plain string, as an LSP client would, and return
+    /// the result. Positions are UTF-16 columns, so the helper converts.
+    fn replay(text: &str, changes: &[super::ChangeEvent]) -> String {
+        let mut current = text.to_string();
+        for change in changes {
+            let start = offset_of(&current, change.range.start);
+            let end = offset_of(&current, change.range.end);
+            current.replace_range(start..end, &change.inserted);
+            // The reported new range must match where the text landed.
+            assert_eq!(offset_of(&current, change.new_range.start), start);
+            assert_eq!(
+                offset_of(&current, change.new_range.end),
+                start + change.inserted.len()
+            );
+        }
+        current
+    }
+
+    fn offset_of(text: &str, pos: Position) -> usize {
+        let mut offset = 0usize;
+        for _ in 0..pos.line {
+            offset += text[offset..].find('\n').map(|i| i + 1).unwrap_or(0);
+        }
+        let mut units = 0u32;
+        for (i, ch) in text[offset..].char_indices() {
+            if units >= pos.character || ch == '\n' {
+                return offset + i;
+            }
+            units += ch.len_utf16() as u32;
+        }
+        text.len()
     }
 
     #[test]

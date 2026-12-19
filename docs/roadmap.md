@@ -1,0 +1,113 @@
+# AsCode roadmap: closing the VS Code gap
+
+Written 2026-12-19. Supersedes the informal gap list; `docs/parity.md` keeps the
+code-volume table, this file keeps the plan.
+
+## Baseline, measured
+
+| Measure | Value |
+|---|---:|
+| Rust in `crates/` | 33,266 lines |
+| Upstream `src/vs` + `extensions` | ~5.39M lines |
+| Mapped parity (`cargo xtask parity`) | 32,138 vs 4.36M = **0.74%** |
+
+`cargo xtask parity` used to map only `base`/`editor`/`platform`/`workbench`
+crates, missing `ascode-gui`, `ascode-scm` and `ascode-auth` - two thirds of the
+codebase. **Fixed in S0** (task P2): every crate now belongs to exactly one
+area, tooling crates are reported apart, and the old 0.24% figure was a 3x
+undercount.
+
+## Delivered
+
+**S0 - enablers and file watching (2026-12-19).** P2, P3, P4, P5 and item 17
+landed together. `cargo xtask parity` classifies every crate (and a
+`.cargo/config.toml` alias finally makes the documented command exist); the rope
+answers line/offset lookups in O(log n) with per-line hashes; `TextBuffer` emits
+`ChangeEvent`s that replay exactly, including batches and undo; `ascode-platform`
+gained a `FileSystem` trait and a `WorkspaceEvent` bus; and `ascode-workspace`
+watches the workspace with `notify`, republishing onto that bus. The workbench
+drains the bus every frame, so the explorer refreshes, clean buffers reload from
+disk, and dirty buffers keep the user's text with a "changed on disk" notice.
+
+## How difficulty is scored
+
+Difficulty = new-subsystem depth x cross-crate churn x integration risk, not
+line count. Effort is focused engineer-weeks with AI assistance, one developer,
+Android and desktop both in scope. Everything must land on both targets; a
+feature that only works on desktop is not done.
+
+## Phase 0 - enablers (build first, they are cheap and unblock everything)
+
+| Id | Task | Why it comes first | Effort |
+|---|---|---|---:|
+| P1 | Split `ascode-gui` (15,160 lines) into `ascode-workbench`, `ascode-editor`, `ascode-terminal-ui` | Every item below edits this one file; the split is the difference between 3-week and 8-week changes | 2-3 wk |
+| P2 | Fix `cargo xtask parity`: map gui/scm/auth, report mapped **and** total | The number the project steers by is 3x wrong | 0.5 wk |
+| P3 | `Document` change events with ranges (old range -> new range, dirty flags) | Incremental LSP, folding invalidation, git gutter, diff, notebooks all subscribe to this | 1 wk |
+| P4 | `FileSystem` trait + `WorkspaceEvent` bus (create/change/delete/rename) | File watching, virtual FS, remote, search index, explorer all consume it | 1 wk |
+| P5 | Line index with O(log n) line<->offset and per-line hash | Sticky scroll, gutter, incremental sync, diff all need it | 0.5 wk |
+
+## Backlog, hardest first
+
+Order is deliberate: the top of the list is where the design risk is, so the
+riskiest work gets the most calendar time. See "Execution order" for why we do
+not build in this order.
+
+| # | Task | Effort | Blocked by | Hard part |
+|---|---|---:|---|---|
+| 1 | Extension host + `vscode.*` API bridge | 12-16 wk | P3, P4 | A second process with a typed RPC surface, activation events, and ~60 API namespaces that must feel native |
+| 2 | Marketplace + VSIX install/update/recommendations | 6-8 wk | 1 | Version solving, unpacking, signature checks, update channels, workspace recommendations |
+| 3 | Remote development + virtual file systems (`workspace.fs`, SSH, containers) | 8-12 wk | P4 | Every path in the app becomes a URI; async everywhere; reconnect/offline semantics |
+| 4 | Grammar engine: TextMate or Tree-sitter, embedded languages, semantic tokens | 6-9 wk | P3, P5 | Replacing 18 hand-written line lexers without regressing highlight latency on a phone |
+| 5 | DAP debugger + debug UI | 6-9 wk | 1 (for extension-provided adapters), P4 | Adapter lifecycle, breakpoints in a text buffer with moving offsets, variable tree virtualization |
+| 6 | Notebooks (`.ipynb`, kernels, outputs) | 5-7 wk | 4, P4 | A second document type with cell-level undo and scroll virtualization |
+| 7 | Split editor groups / layout engine | 4-6 wk | P1 | egui is immediate mode: panes, drag-to-split and pinned/preview tabs need a persistent layout model |
+| 8 | VT100/xterm terminal emulator + multi-terminal UX | 4-6 wk | P5 | A real grid, SGR/256/truecolor, alt screen, scroll regions, reflow on resize; today `AnsiFilter` deletes escapes |
+| 9 | Diff/merge editor + git gutter + hunk staging | 4-5 wk | P3, P5 | Aligning two buffers into rows, inline intraline diff, 3-way merge state machine |
+| 10 | LSP depth: incremental `didChange`, workspace symbols, folding/selection ranges, call+type hierarchy, document links, semantic tokens | 3-4 wk | P3, P5 | Correct sync against an out-of-process server while the user types |
+| 11 | Editor depth: folding, sticky scroll, indent guides, bracket colorization + guides, linked editing | 3 wk | P5 | Folding in a single `TextEdit` means owning the row model instead of deferring to egui |
+| 12 | Snippets, Emmet, auto-closing/surround pairs, smart select, box selection, ghost-text completions | 3 wk | P3, 11 | A snippet parser with tabstops/transforms, and an inline-text layer egui does not provide |
+| 13 | Settings/theming: TextMate theme loader, file+product icon themes, JSON-schema `settings.json` with completion and hover | 2-3 wk | P2 | Turning arbitrary theme JSON into the small color set the workbench uses without a CSS layer |
+| 14 | Search: ripgrep-class regex, replace preview/diff, search editor | 2-3 wk | P4 | Streaming results from a parallel walker while the query keeps changing |
+| 15 | Views: Timeline, Output channel selector, `tasks.json` runner with problem matchers, Problems grouping/filtering | 2-3 wk | P4 | Problem matchers are user-supplied regex contracts; Output needs per-service log routing |
+| 16 | Rich surfaces: minimap render, CodeLens, inlay hints UI, color pickers, peek definition/references widgets | 2 wk | 10, 11 | Peek and inlay hints both perturb text layout, which fights a plain `TextEdit` |
+| 17 | OS file watching (`notify`) and reconciliation | 1-2 wk | P4 | Debouncing, editor conflict handling, ignore rules that match the explorer |
+| 18 | Encodings beyond UTF-8/UTF-16 and large-file mode safeguards | 1-2 wk | P3 | Decode/encode round-tripping, million-line viewport tuning |
+| 19 | Profiles, Settings Sync, Workspace Trust | 1-2 wk | P4 | Trust gates must be enforced at every command, not only in menus |
+| 20 | Accessibility hardening: AccessKit wiring, high-contrast themes, keyboard-only audit | 1-2 wk + ongoing | - | egui's accessibility tree is thinner than ARIA; needs per-widget roles and announcements |
+
+## Execution order (leverage-optimal, dependency-sound)
+
+Hardest-first is the backlog order, not the build order. The four highest
+leverage gaps - terminal rendering, incremental LSP + gutter/diff, folding +
+snippets, file watching - are also the cheapest, and each one is on the
+critical path for a later XL item, so building them early costs nothing and
+pays immediately.
+
+| Sprint | Ships | Notes |
+|---|---|---|
+| S0 (2-3 wk) | P2, P3, P4, P5, 17 | Enablers + file watching: the first user-visible win, and the plumbing everything else needs |
+| S1 (3-4 wk) | 8 | VT100/xterm grid, truecolor, alt screen, reflow, terminal tabs. The single biggest daily-use gap |
+| S2 (3-4 wk) | 10, 9 | Incremental sync, then git gutter + diff view + hunk staging on the same change plumbing |
+| S3 (3 wk) | 11, 12 | Folding and snippets; folding ranges arrive with item 10 |
+| S4 (3-4 wk) | 14, 15, 16 | Cheap breadth: search, output/tasks/problems, minimap/CodeLens |
+| S5 (3 wk) | P1 | Crate split once the editor file has grown again; do it before the XL items, not after |
+| S6+ (quarters) | 1 -> 2, then 3, 5, 4, 6, 7 | Ecosystem and platform: the multi-month tracks, sequenced by what unlocks the most extensions per month |
+
+Rationale for the two long tracks landing after S5: the extension host (1) and
+remote (3) are only worth their cost once the editor can render a terminal,
+a diff and a folded document, because that is what extensions and remotes
+actually drive. Their designs depend on P3/P4/P5, which S0 delivers.
+
+## Definition of done (every item)
+
+- Unit tests for the new model types; no mocks of the code under test.
+- Verified on the Android emulator **and** desktop at 411 and 900 px wide.
+- `cargo fmt`, `cargo clippy --all-targets` clean, full test suite green.
+- `docs/parity.md` regenerated where the item changes the mapped LOC.
+- No feature that only works on one target.
+
+## Non-goals
+
+Electron, Chromium, a Node.js runtime inside the app, telemetry and crash
+reporting, and code signing/auto-update for Windows and macOS. The first two
+are the weight we exist to avoid; the rest are optional for a fast editor.

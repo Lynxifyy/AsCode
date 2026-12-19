@@ -168,6 +168,15 @@ struct OpenDocument {
     language_explicit: bool,
 }
 
+/// Outcome of comparing a document with its file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    Reloaded,
+    Unchanged,
+    Conflicted,
+    Missing,
+}
+
 impl OpenDocument {
     fn new(path: &Path, text: &str) -> Self {
         let uri = ascode_platform::path_to_uri(path);
@@ -797,6 +806,15 @@ pub struct EditorApp {
     terminal_autofocus: bool,
     trees: Vec<(PathBuf, TreeEntry)>,
     root: PathBuf,
+    /// Files changed outside the editor reach the workbench through this bus.
+    events: ascode_platform::EventBus,
+    event_rx: std::sync::mpsc::Receiver<ascode_platform::WorkspaceEvent>,
+    watcher: Option<ascode_workspace::WorkspaceWatcher>,
+    /// Set when the backend refused to watch, so we do not retry every frame.
+    watch_failed: bool,
+    /// Files that changed on disk while holding unsaved edits; the tab keeps
+    /// the user's text and says so in the status bar instead of clobbering it.
+    stale_on_disk: Vec<PathBuf>,
     /// Every root of the workspace; `root` is the first.
     folders: Vec<ascode_workspace::Folder>,
     project_view: projects::State,
@@ -1052,7 +1070,14 @@ impl EditorApp {
                 recent_projects.list(),
             ))
         };
+        let events = ascode_platform::EventBus::new();
+        let event_rx = events.subscribe();
         let mut app = EditorApp {
+            events,
+            event_rx,
+            watcher: None,
+            watch_failed: false,
+            stale_on_disk: Vec::new(),
             settings,
             theme,
             keymap: Keymap::with_defaults(),
@@ -1204,10 +1229,131 @@ impl EditorApp {
         self.testing.refresh(&self.root);
         self.scm = scm::ScmState::new(&self.root);
         self.lsp = lsp::LspManager::new(&self.root, &self.settings.clone());
+        self.watch_workspace();
         self.recent_projects.touch(&self.root);
         self.project_view.recent.touch(&self.root);
         self.remember_setting("workbench.recentProjects", self.recent_projects.to_json());
         self.facts.project_opened = true;
+    }
+
+    /// Watch the workspace root so changes made outside the editor show up.
+    fn watch_workspace(&mut self) {
+        match ascode_workspace::WorkspaceWatcher::start(&self.root, self.events.clone()) {
+            Ok(watcher) => {
+                self.watcher = Some(watcher);
+                self.watch_failed = false;
+            }
+            Err(error) => {
+                self.watcher = None;
+                self.watch_failed = true;
+                self.status = format!("File watching unavailable: {error}");
+            }
+        }
+    }
+
+    /// Drain watcher and bus events, then bring the tree and open documents up
+    /// to date. Called once per frame.
+    fn pump_file_events(&mut self) {
+        // Workspaces opened from the command line never pass through
+        // `apply_workspace`, so the first frame starts their watcher.
+        if self.watcher.is_none() && !self.watch_failed && !self.root.as_os_str().is_empty() {
+            self.watch_workspace();
+        }
+        let mut events = Vec::new();
+        if let Some(watcher) = self.watcher.as_mut() {
+            watcher.pump();
+        }
+        while let Ok(event) = self.event_rx.try_recv() {
+            events.push(event);
+        }
+        if events.is_empty() {
+            return;
+        }
+        let mut tree_changed = false;
+        let mut reloaded: Vec<PathBuf> = Vec::new();
+        let mut conflicted: Vec<PathBuf> = Vec::new();
+        let mut removed: Vec<PathBuf> = Vec::new();
+        let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for event in events {
+            match event {
+                ascode_platform::WorkspaceEvent::Created(path)
+                | ascode_platform::WorkspaceEvent::Changed(path) => {
+                    tree_changed = true;
+                    if self.open.iter().any(|doc| doc.path == path) {
+                        reloaded.push(path);
+                    }
+                }
+                ascode_platform::WorkspaceEvent::Removed(path) => {
+                    tree_changed = true;
+                    if self.open.iter().any(|doc| doc.path == path) {
+                        removed.push(path);
+                    }
+                }
+                ascode_platform::WorkspaceEvent::Renamed { from, to } => {
+                    tree_changed = true;
+                    renamed.push((from, to));
+                }
+            }
+        }
+        for path in removed {
+            if let Some(doc) = self.open.iter_mut().find(|doc| doc.path == path) {
+                // Keep the text: it is the only copy left.
+                doc.dirty = true;
+            }
+            self.notify(format!("{} was deleted on disk", path.display()));
+        }
+        for (from, to) in renamed {
+            let title = to
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| to.display().to_string());
+            if let Some(doc) = self.open.iter_mut().find(|doc| doc.path == from) {
+                doc.path = to.clone();
+                doc.uri = ascode_platform::path_to_uri(&to);
+            }
+            self.tabs
+                .retitle(&path_to_uri(&from), &path_to_uri(&to), &title);
+        }
+        for path in reloaded {
+            match self.reload_from_disk(&path) {
+                Reload::Conflicted => conflicted.push(path),
+                Reload::Reloaded | Reload::Unchanged | Reload::Missing => {}
+            }
+        }
+        for path in conflicted {
+            let message = format!("{} changed on disk; unsaved edits kept", path.display());
+            self.notify(message);
+        }
+        if tree_changed {
+            self.refresh_tree();
+        }
+    }
+
+    /// Replace an open document with its on-disk contents unless the user has
+    /// unsaved edits.
+    fn reload_from_disk(&mut self, path: &Path) -> Reload {
+        let Some(index) = self.open.iter().position(|doc| doc.path == path) else {
+            return Reload::Missing;
+        };
+        let Ok(text) = ascode_platform::read_text(path) else {
+            return Reload::Missing;
+        };
+        let doc = &mut self.open[index];
+        if doc.buffer.text() == text {
+            return Reload::Unchanged;
+        }
+        if doc.dirty {
+            if !self.stale_on_disk.iter().any(|stale| stale == path) {
+                self.stale_on_disk.push(path.to_path_buf());
+            }
+            return Reload::Conflicted;
+        }
+        doc.buffer = TextBuffer::new(&text);
+        doc.text = text;
+        doc.dirty = false;
+        doc.rehighlight();
+        self.tabs.mark_dirty(&doc.uri, false);
+        Reload::Reloaded
     }
 
     fn remember_setting(&mut self, key: &str, value: serde_json::Value) {
@@ -1293,6 +1439,7 @@ impl EditorApp {
                 doc.text = text;
                 let path = doc.path.clone();
                 self.tabs.mark_dirty(&path_to_uri(&path), false);
+                self.stale_on_disk.retain(|stale| stale != &path);
                 saved = Some(path);
             }
             Err(error) => {
@@ -6978,6 +7125,11 @@ fn save_settings(settings: &Settings) {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump_file_events();
+        if self.watcher.is_some() {
+            // Disk changes cannot wake egui by themselves; poll while idle.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         let rect = ctx.content_rect();
         self.narrow = rect.width() < 600.0;
         if rect != self.last_rect {
