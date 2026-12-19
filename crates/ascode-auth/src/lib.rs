@@ -12,7 +12,7 @@
 //! The token is written to `<config>/auth.json` with 0600 permissions. Nothing
 //! here talks to git; `ascode-scm` reads the token to authenticate pushes.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -84,6 +84,20 @@ pub struct Account {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// The profile blurb, shown on the account page.
+    #[serde(default)]
+    pub bio: Option<String>,
+    /// Public repository count, as GitHub reports it.
+    #[serde(default)]
+    pub public_repos: Option<u32>,
+    #[serde(default)]
+    pub followers: Option<u32>,
+    /// `https://github.com/<login>`, opened from the account page.
+    #[serde(default)]
+    pub html_url: Option<String>,
+    /// Company / location line, when the profile has one.
+    #[serde(default)]
+    pub company: Option<String>,
 }
 
 /// What the device flow hands back before the user has typed the code.
@@ -453,7 +467,60 @@ pub fn fetch_account(token: &str) -> Result<Account, AuthError> {
             .and_then(|value| value.as_str())
             .map(str::to_string),
         scopes,
+        bio: json
+            .get("bio")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        public_repos: json
+            .get("public_repos")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as u32),
+        followers: json
+            .get("followers")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as u32),
+        html_url: json
+            .get("html_url")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        company: json
+            .get("company")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
     })
+}
+
+/// Re-read the profile for a stored credential, keeping its token and method.
+///
+/// The token store may predate a field, and GitHub changes a profile whenever
+/// the user does, so the account page refreshes it on demand.
+pub fn refresh_account(
+    store: &TokenStore,
+    credential: &Credential,
+) -> Result<Credential, AuthError> {
+    let account = fetch_account(&credential.token)?;
+    let refreshed = Credential {
+        token: credential.token.clone(),
+        account,
+        method: credential.method.clone(),
+    };
+    store.save(&refreshed).map_err(AuthError::Io)?;
+    Ok(refreshed)
+}
+
+/// Download a URL (the avatar) into memory. Unauthenticated on purpose: the
+/// avatar CDN does not accept tokens, and the image is public.
+pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, AuthError> {
+    let response = agent()
+        .get(url)
+        .call()
+        .map_err(|error| AuthError::Network(error.to_string()))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(AuthError::Io)?;
+    Ok(bytes)
 }
 
 /// GitHub reports granted scopes in a response header; the JSON body does not
@@ -617,6 +684,11 @@ mod tests {
                 name: Some("The Octocat".into()),
                 avatar_url: None,
                 scopes: vec!["repo".into()],
+                bio: None,
+                public_repos: None,
+                followers: None,
+                html_url: None,
+                company: None,
             },
             method: "device".into(),
         };
@@ -637,6 +709,42 @@ mod tests {
         assert!(store.load().is_none());
         store.clear().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_fields_survive_the_token_store() {
+        let dir = std::env::temp_dir().join(format!("ascode-auth-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TokenStore::new(&dir);
+        let credential = Credential {
+            token: "gho_test".into(),
+            account: Account {
+                login: "octocat".into(),
+                name: Some("The Octocat".into()),
+                avatar_url: Some("https://avatars.githubusercontent.com/u/583231".into()),
+                scopes: vec!["repo".into(), "read:user".into()],
+                bio: Some("Mascot".into()),
+                public_repos: Some(8),
+                followers: Some(14000),
+                html_url: Some("https://github.com/octocat".into()),
+                company: Some("GitHub".into()),
+            },
+            method: "device".into(),
+        };
+        store.save(&credential).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.account.public_repos, Some(8));
+        assert_eq!(loaded.account.bio.as_deref(), Some("Mascot"));
+        assert_eq!(loaded.method, "device");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_credentials_without_a_profile_still_load() {
+        let json = r#"{"token":"t","account":{"login":"a","name":null,"avatar_url":null,"scopes":[]},"method":"device"}"#;
+        let credential: Credential = serde_json::from_str(json).unwrap();
+        assert_eq!(credential.account.login, "a");
+        assert_eq!(credential.account.public_repos, None);
     }
 
     #[test]

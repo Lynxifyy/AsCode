@@ -6,7 +6,6 @@
 //! `PATH`, and lets the command be overridden per language.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
@@ -25,9 +24,16 @@ pub struct Row {
     pub language: String,
     pub command: String,
     pub args: Vec<String>,
-    pub installed: bool,
+    /// Where the binary was found, if it was.
+    pub resolved: Option<std::path::PathBuf>,
     /// Editable command, so a server outside `PATH` can be pointed at.
     pub edit: String,
+}
+
+impl Row {
+    pub fn installed(&self) -> bool {
+        self.resolved.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -47,7 +53,7 @@ impl State {
         self.rows = crate::lsp::server_specs(settings)
             .into_iter()
             .map(|spec| Row {
-                installed: binary_on_path(&spec.command),
+                resolved: crate::lsp::resolve_command(&spec.command),
                 edit: spec.command.clone(),
                 language: spec.language,
                 command: spec.command,
@@ -77,16 +83,6 @@ pub fn settings_value(
         map.insert(language.clone(), single_server(command, &args));
     }
     Value::Object(map)
-}
-
-fn binary_on_path(command: &str) -> bool {
-    if command.contains('/') {
-        return Path::new(command).is_file();
-    }
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| dir.join(command).is_file())
 }
 
 pub fn view(ui: &mut egui::Ui, state: &mut State, colors: &chrome::Colors) -> Action {
@@ -122,7 +118,7 @@ pub fn view(ui: &mut egui::Ui, state: &mut State, colors: &chrome::Colors) -> Ac
                             egui::Vec2::splat(13.0),
                         ),
                         icons::Icon::Flask,
-                        if row.installed {
+                        if row.installed() {
                             colors.accent
                         } else {
                             colors.muted
@@ -134,13 +130,13 @@ pub fn view(ui: &mut egui::Ui, state: &mut State, colors: &chrome::Colors) -> Ac
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(if row.installed {
+                            RichText::new(if row.installed() {
                                 "installed"
                             } else {
                                 "not found"
                             })
                             .size(10.5)
-                            .color(if row.installed {
+                            .color(if row.installed() {
                                 colors.accent
                             } else {
                                 colors.muted
@@ -157,6 +153,16 @@ pub fn view(ui: &mut egui::Ui, state: &mut State, colors: &chrome::Colors) -> Ac
                             .font(egui::FontId::monospace(11.5)),
                     );
                 });
+                if let Some(path) = &row.resolved {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(path.display().to_string())
+                                .size(10.0)
+                                .color(colors.muted),
+                        );
+                    });
+                }
                 ui.add_space(4.0);
             }
 
@@ -169,6 +175,33 @@ pub fn view(ui: &mut egui::Ui, state: &mut State, colors: &chrome::Colors) -> Ac
                     }
                 });
             }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Where servers are looked for")
+                            .size(11.5)
+                            .color(colors.text),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(crate::lsp::searched_places())
+                            .size(10.5)
+                            .color(colors.muted),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Drop a server binary in one of those folders, or type its full \
+                             path above and save.",
+                        )
+                        .size(10.5)
+                        .color(colors.muted),
+                    );
+                });
+            });
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -214,14 +247,14 @@ mod tests {
                     language: "rust".into(),
                     command: "rust-analyzer".into(),
                     args: Vec::new(),
-                    installed: false,
+                    resolved: None,
                     edit: "rust-analyzer".into(),
                 },
                 Row {
                     language: "python".into(),
                     command: "pylsp".into(),
                     args: Vec::new(),
-                    installed: false,
+                    resolved: None,
                     edit: "/opt/py/pylsp".into(),
                 },
             ],

@@ -107,7 +107,8 @@ impl Pack {
         } else {
             u32::from_be_bytes(fanout[(first - 1) * 4..first * 4].try_into().ok()?) as usize
         };
-        let mut high = u32::from_be_bytes(fanout[first * 4..first * 4 + 4].try_into().ok()?) as usize;
+        let mut high =
+            u32::from_be_bytes(fanout[first * 4..first * 4 + 4].try_into().ok()?) as usize;
         let names = 8 + 256 * 4;
         while low < high {
             let mid = (low + high) / 2;
@@ -356,5 +357,4 @@ impl Odb {
         fs::rename(&staging, target)?;
         Ok(oid)
     }
-
 }

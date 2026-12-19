@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use super::sha1::{hex, sha1, unhex};
 use super::objects::Oid;
+use super::sha1::{hex, sha1, unhex};
 use crate::GitError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +183,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("temp dir");
         let mut index = Index::default();
         for length in 1..=32 {
-            let path: String = std::iter::repeat('x').take(length).collect();
+            let path: String = "x".repeat(length);
             index.insert(Entry {
                 path,
                 oid: [length as u8; 20],

@@ -31,6 +31,10 @@ pub struct LineState {
     pub in_fence: bool,
     /// Nesting depth for Markdown/HTML constructs that span lines.
     pub depth: u16,
+    /// Lua long-bracket level (0 = none) for `[[ ... ]]` and `[==[ ... ]==]`.
+    pub long_level: u16,
+    /// Whether `long_level` belongs to a `--[[ ... ]]` comment, not a string.
+    pub long_comment: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

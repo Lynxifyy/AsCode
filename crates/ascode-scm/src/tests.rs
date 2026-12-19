@@ -413,8 +413,8 @@ fn blame_parser_skips_headers_and_keeps_content() {
 
 mod native_backend {
     use super::*;
-    use std::process::Command;
     use crate::native::NativeRepo;
+    use std::process::Command;
 
     fn native(fixture: &Fixture) -> NativeRepo {
         NativeRepo::open(&fixture.dir)
@@ -435,17 +435,6 @@ mod native_backend {
 
     fn native_repo(fixture: &Fixture) -> NativeRepo {
         native(fixture)
-    }
-
-    fn branch_and_counts(fixture: &Fixture) -> Vec<(String, String, bool)> {
-        let mut out: Vec<(String, String, bool)> = native(fixture)
-            .branches()
-            .expect("native branches")
-            .into_iter()
-            .map(|branch| (branch.name, branch.head, branch.current))
-            .collect();
-        out.sort();
-        out
     }
 
     #[test]
@@ -526,7 +515,10 @@ mod native_backend {
 
         fixture.write("file.txt", "changed\n");
         let status = native(&fixture).status().expect("status from pack");
-        assert_eq!(Fixture::paths(&status.unstaged), vec!["file.txt".to_string()]);
+        assert_eq!(
+            Fixture::paths(&status.unstaged),
+            vec!["file.txt".to_string()]
+        );
     }
 
     #[test]
@@ -541,7 +533,9 @@ mod native_backend {
             .replace("line 10\n", "line ten\nline ten and a half\n");
         fixture.write("file.txt", &after);
 
-        let diff = native(&fixture).diff(Some("file.txt"), false).expect("diff");
+        let diff = native(&fixture)
+            .diff(Some("file.txt"), false)
+            .expect("diff");
         let numstat = fixture.git(&["diff", "--numstat", "--", "file.txt"]);
         let mut parts = numstat.split_whitespace();
         let added: u32 = parts.next().unwrap().parse().unwrap();
@@ -585,16 +579,16 @@ mod native_backend {
 
         let porcelain = fixture.git(&["status", "--porcelain"]);
         assert!(porcelain.trim().is_empty(), "work tree clean: {porcelain}");
-        assert_eq!(fixture.git(&["log", "-1", "--format=%s"]).trim(), "native commit");
+        assert_eq!(
+            fixture.git(&["log", "-1", "--format=%s"]).trim(),
+            "native commit"
+        );
         let files = fixture.git(&["show", "--name-only", "--format=", "HEAD"]);
         let mut names: Vec<&str> = files.lines().filter(|l| !l.trim().is_empty()).collect();
         names.sort();
         assert_eq!(names, vec!["a.txt", "b.txt"]);
         // git itself can read the object we wrote
-        assert_eq!(
-            fixture.git(&["cat-file", "-p", "HEAD:a.txt"]),
-            "one\ntwo\n"
-        );
+        assert_eq!(fixture.git(&["cat-file", "-p", "HEAD:a.txt"]), "one\ntwo\n");
     }
 
     /// Path lengths that land on every residue modulo eight: the index pads
@@ -606,7 +600,7 @@ mod native_backend {
         let repo = native(&fixture);
         let mut paths = Vec::new();
         for length in 1..=20 {
-            let name: String = std::iter::repeat('n').take(length).collect();
+            let name: String = "n".repeat(length);
             fixture.write(&name, "x\n");
             paths.push(name);
         }
@@ -614,10 +608,19 @@ mod native_backend {
         let listed = fixture.git(&["ls-files"]);
         assert_eq!(listed.lines().count(), 20, "{listed}");
         let porcelain = fixture.git(&["status", "--porcelain"]);
-        assert!(porcelain.lines().all(|line| line.starts_with("A  ")), "{porcelain}");
+        assert!(
+            porcelain.lines().all(|line| line.starts_with("A  ")),
+            "{porcelain}"
+        );
         repo.commit("many names", false).expect("commit");
         assert!(fixture.git(&["status", "--porcelain"]).trim().is_empty());
-        assert_eq!(fixture.git(&["ls-tree", "-r", "--name-only", "HEAD"]).lines().count(), 20);
+        assert_eq!(
+            fixture
+                .git(&["ls-tree", "-r", "--name-only", "HEAD"])
+                .lines()
+                .count(),
+            20
+        );
     }
 
     #[test]
@@ -628,7 +631,9 @@ mod native_backend {
         fixture.write("a.txt", "changed\n");
         fixture.write("loose.txt", "delete me\n");
 
-        native(&fixture).stage(&["a.txt".to_string()]).expect("stage");
+        native(&fixture)
+            .stage(&["a.txt".to_string()])
+            .expect("stage");
         native(&fixture)
             .unstage(&["a.txt".to_string()])
             .expect("unstage");
@@ -669,7 +674,9 @@ mod native_backend {
         fixture.write("a.txt", "one\n");
         fixture.commit_all("first");
         fixture.write("a.txt", "two\n");
-        native(&fixture).stage(&["a.txt".to_string()]).expect("stage");
+        native(&fixture)
+            .stage(&["a.txt".to_string()])
+            .expect("stage");
         native(&fixture).commit("amended", true).expect("amend");
         let parents = fixture.git(&["rev-list", "--count", "HEAD"]);
         assert_eq!(parents.trim(), "1");
@@ -679,7 +686,12 @@ mod native_backend {
     #[test]
     fn remote_url_comes_from_the_config() {
         let fixture = Fixture::new("native-remote");
-        fixture.git(&["remote", "add", "origin", "https://github.com/example/repo.git"]);
+        fixture.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ]);
         assert_eq!(
             native(&fixture).remote_url().as_deref(),
             Some("https://github.com/example/repo.git")

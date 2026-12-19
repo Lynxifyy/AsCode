@@ -92,6 +92,8 @@ struct Browser {
     dir: PathBuf,
     entries: Vec<(PathBuf, String, bool)>,
     new_name: String,
+    /// Editable copy of `dir`, so a path can be typed on a phone.
+    path_edit: String,
     focus_new: bool,
     purpose: BrowserPurpose,
 }
@@ -111,6 +113,7 @@ impl Browser {
 
     fn with_purpose(dir: PathBuf, purpose: BrowserPurpose) -> Self {
         let mut browser = Browser {
+            path_edit: dir.display().to_string(),
             dir,
             entries: Vec::new(),
             new_name: String::new(),
@@ -119,6 +122,12 @@ impl Browser {
         };
         browser.refresh();
         browser
+    }
+
+    fn navigate(&mut self, dir: PathBuf) {
+        self.dir = dir;
+        self.path_edit = self.dir.display().to_string();
+        self.refresh();
     }
 
     fn refresh(&mut self) {
@@ -805,6 +814,11 @@ pub struct EditorApp {
     notifications: Vec<String>,
     bell_open: bool,
     dialog: Option<Dialog>,
+    /// Set when a dialog opens so its text field takes the keyboard once.
+    dialog_focus: bool,
+    /// True when the window is phone-sized; the explorer then steps aside as
+    /// soon as a file opens, because 230px of explorer leaves no room to read.
+    narrow: bool,
     feedback_text: String,
     search_query: String,
     search_results: Vec<ascode_workspace::SearchMatch>,
@@ -854,11 +868,20 @@ pub struct EditorApp {
 }
 
 /// Small modal windows that are not the palette or the browser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Dialog {
     About,
     Feedback,
     Clone,
+    /// Rename `path` to whatever the text field says.
+    Rename {
+        path: PathBuf,
+        name: String,
+    },
+    /// Delete `path` after a confirmation.
+    Delete {
+        path: PathBuf,
+    },
 }
 
 const TITLE_HEIGHT: f32 = 35.0;
@@ -973,6 +996,8 @@ impl EditorApp {
             Command::new("ascode.action.openFolder", "Open Folder...").with_category("File"),
             Command::new("ascode.action.toggleTheme", "Toggle Light/Dark Theme")
                 .with_category("View"),
+            Command::new("ascode.action.deleteFile", "Delete File...").with_category("File"),
+            Command::new("ascode.action.renameFile", "Rename File...").with_category("File"),
         ] {
             commands.register(command.clone());
         }
@@ -1052,6 +1077,8 @@ impl EditorApp {
             notifications: Vec::new(),
             bell_open: false,
             dialog: None,
+            dialog_focus: false,
+            narrow: false,
             feedback_text: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
@@ -1185,6 +1212,9 @@ impl EditorApp {
     fn open_path(&mut self, path: &Path) {
         self.remember_recent(path);
         self.show_welcome = false;
+        if self.narrow {
+            self.sidebar = false;
+        }
         if let Some(index) = self.open.iter().position(|d| d.path == path) {
             self.active = index;
             self.tabs.set_active(index);
@@ -1267,6 +1297,9 @@ impl EditorApp {
         let font_size = self.settings.get_i64("editor.fontSize").unwrap_or(14) as f32;
         match id {
             "workbench.action.files.save" => self.save(false),
+            "workbench.action.files.saveAll" => self.save_all(),
+            "ascode.action.deleteFile" | "file.delete" => self.delete_active_file(),
+            "ascode.action.renameFile" | "file.rename" => self.rename_active_file(),
             "workbench.action.files.saveAs" => self.save(true),
             "workbench.action.files.openFile" | "workbench.action.quickOpen" => {
                 self.open_palette(PaletteMode::Files)
@@ -1837,6 +1870,20 @@ impl EditorApp {
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        // Eight top-level menus need roughly 560px; on a phone in portrait the
+        // row runs off the window and the last menus are unreachable. The
+        // command palette lists the same commands, grouped by the same
+        // categories, so it becomes the menu on narrow windows.
+        if ui.available_width() < 560.0 {
+            if ui
+                .button("Menus")
+                .on_hover_text("Every command, grouped by menu")
+                .clicked()
+            {
+                self.open_palette(PaletteMode::Commands);
+            }
+            return;
+        }
         let colors = self.colors;
         {
             let style = ui.style_mut();
@@ -2182,15 +2229,26 @@ impl EditorApp {
     /// Run one source-control action, then refresh the view from git. Every
     /// git mutation funnels through here so the sidebar can never drift.
     fn apply_scm_action(&mut self, action: scm::Action) {
-        if matches!(action, scm::Action::Init) {
-            match ascode_scm::Repo::init(&self.root) {
-                Ok(repo) => {
-                    self.scm = scm::ScmState::from_repo(&self.root, Some(repo));
-                    self.status = "Initialized a git repository".into();
+        match action {
+            scm::Action::Init => {
+                match ascode_scm::Repo::init(&self.root) {
+                    Ok(repo) => {
+                        self.scm = scm::ScmState::from_repo(&self.root, Some(repo));
+                        self.status = "Initialized a git repository".into();
+                    }
+                    Err(error) => self.status = format!("git init failed: {error}"),
                 }
-                Err(error) => self.status = format!("git init failed: {error}"),
+                return;
             }
-            return;
+            scm::Action::SelectRepo(index) => {
+                self.scm.select_repo(index);
+                return;
+            }
+            scm::Action::Rescan => {
+                self.scm = scm::ScmState::new(&self.root);
+                return;
+            }
+            _ => {}
         }
         let Some(repo) = self.scm.repo.clone() else {
             self.status = "This workspace is not a git repository".into();
@@ -2198,7 +2256,9 @@ impl EditorApp {
         };
         let result: Result<String, String> = (|| match action {
             // Handled above, before this match needed a repository.
-            scm::Action::Init => Ok(String::new()),
+            scm::Action::Init | scm::Action::SelectRepo(_) | scm::Action::Rescan => {
+                Ok(String::new())
+            }
             scm::Action::Stage(paths) => {
                 let count = paths.len();
                 repo.stage(&paths).map_err(|e| e.to_string())?;
@@ -2300,6 +2360,27 @@ impl EditorApp {
         browser.new_name = "untitled.md".into();
         browser.focus_new = true;
         self.browser = Some(browser);
+    }
+
+    /// Write every dirty document back to disk.
+    fn save_all(&mut self) {
+        let dirty: Vec<PathBuf> = self
+            .open
+            .iter()
+            .filter(|doc| doc.dirty)
+            .map(|doc| doc.path.clone())
+            .collect();
+        if dirty.is_empty() {
+            self.notify("Nothing to save");
+            return;
+        }
+        for path in &dirty {
+            if let Some(index) = self.open.iter().position(|doc| doc.path == *path) {
+                self.active = index;
+                self.save(false);
+            }
+        }
+        self.notify(format!("Saved {} file(s)", dirty.len()));
     }
 
     fn close_tab(&mut self, slot: usize) {
@@ -2618,6 +2699,8 @@ impl EditorApp {
             Activity::Explorer => vec![
                 ("New File…", "new-file"),
                 ("New Folder…", "new-folder"),
+                ("Rename File…", "rename-file"),
+                ("Delete File…", "delete-file"),
                 ("Refresh Explorer", "refresh"),
                 ("Add Folder to Workspace…", "add-folder"),
                 ("Save Workspace", "save-workspace"),
@@ -2655,6 +2738,8 @@ impl EditorApp {
                 let root = self.root.clone();
                 self.create_entry(&root, true);
             }
+            "rename-file" => self.rename_active_file(),
+            "delete-file" => self.delete_active_file(),
             "refresh" => {
                 self.refresh_tree();
                 self.project_view.refresh(&self.folders.clone());
@@ -2826,7 +2911,16 @@ impl EditorApp {
                 Err(error) => self.notify(format!("GitHub sign-in failed: {error}")),
             }
         }
-        if self.accounts.busy {
+        if let Some(outcome) = self.accounts.poll_profile() {
+            match outcome {
+                Ok(credential) => self.notify(format!(
+                    "Updated the GitHub profile for {}",
+                    credential.account.login
+                )),
+                Err(error) => self.notify(format!("Profile refresh failed: {error}")),
+            }
+        }
+        if self.accounts.busy || self.accounts.profile_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
         if self.run.is_running() {
@@ -2936,23 +3030,35 @@ impl EditorApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.dialog else {
+        let Some(mut dialog) = self.dialog.clone() else {
             return;
+        };
+        // A fixed 420x420 window overflows a phone in portrait and leaves a
+        // mostly empty box on a desktop. Size each dialog to its content.
+        let width = (ctx.content_rect().width() - 32.0).clamp(280.0, 480.0);
+        let height = match &dialog {
+            Dialog::About => 300.0,
+            Dialog::Feedback => 330.0,
+            Dialog::Clone => 170.0,
+            Dialog::Rename { .. } => 130.0,
+            Dialog::Delete { .. } => 170.0,
         };
         let colors = self.colors;
         let mut close = false;
-        egui::Window::new(match dialog {
+        egui::Window::new(match &dialog {
             Dialog::About => "About AsCode",
             Dialog::Feedback => "Provide Feedback",
             Dialog::Clone => "Clone Git Repository",
+            Dialog::Rename { .. } => "Rename",
+            Dialog::Delete { .. } => "Delete",
         })
         .collapsible(false)
         .resizable(false)
-        .default_width(420.0)
+        .default_size([width, height])
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_width(400.0);
-            match dialog {
+            ui.set_width(width - 20.0);
+            match &mut dialog {
                 Dialog::About => {
                     ui.horizontal(|ui| {
                         let (rect, _) =
@@ -3036,6 +3142,82 @@ impl EditorApp {
                         }
                     }
                 }
+                Dialog::Rename { path, name } => {
+                    ui.label(
+                        egui::RichText::new(format!("Rename {}", path.display()))
+                            .size(11.5)
+                            .color(colors.muted),
+                    );
+                    ui.add_space(6.0);
+                    let response = ui.add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::TextEdit::singleline(name),
+                    );
+                    if std::mem::take(&mut self.dialog_focus) {
+                        response.request_focus();
+                    }
+                    let submitted = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if (ui.button("Rename").clicked() || submitted) && !name.trim().is_empty() {
+                            let target = path.with_file_name(name.trim());
+                            match std::fs::rename(&*path, &target) {
+                                Ok(()) => {
+                                    if let Some(doc) =
+                                        self.open.iter_mut().find(|doc| doc.path == *path)
+                                    {
+                                        doc.path = target.clone();
+                                        doc.uri = path_to_uri(&target);
+                                    }
+                                    self.refresh_tree();
+                                    let name = target
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    self.notify(format!("Renamed to {name}"));
+                                    close = true;
+                                }
+                                Err(error) => self.notify(format!("Rename failed: {error}")),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                Dialog::Delete { path } => {
+                    ui.label(
+                        egui::RichText::new(format!("Delete {}?", path.display()))
+                            .size(12.5)
+                            .color(colors.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(if path.is_dir() {
+                            "The folder and everything in it is removed from disk. This cannot be undone."
+                        } else {
+                            "The file is removed from disk. This cannot be undone."
+                        })
+                        .size(11.5)
+                        .color(colors.muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let delete = egui::Button::new(
+                            egui::RichText::new("Delete").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(0xC4, 0x2B, 0x1C));
+                        if ui.add(delete).clicked() {
+                            let target = path.clone();
+                            self.perform_delete(&target);
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
                 Dialog::Feedback => {
                     ui.label(
                         egui::RichText::new("What went wrong, or what would help?")
@@ -3094,9 +3276,9 @@ impl EditorApp {
                 }
             });
         });
-        if close {
-            self.dialog = None;
-        }
+        // The dialog is a clone: without writing it back, every keystroke in
+        // the rename field was thrown away at the end of the frame.
+        self.dialog = if close { None } else { Some(dialog) };
     }
 
     fn persist_walkthrough_progress(&mut self) {
@@ -3240,17 +3422,14 @@ impl EditorApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0);
-                        if chrome::icon_button(
+                        let menu_button = chrome::icon_button(
                             ui,
                             icons::Icon::Ellipsis,
                             18.0,
                             colors.muted,
                             colors.hover,
-                        )
-                        .clicked()
-                        {
-                            self.explorer_header_menu(ui);
-                        }
+                        );
+                        self.explorer_header_menu(&menu_button);
                         if chrome::icon_button(
                             ui,
                             icons::Icon::Refresh,
@@ -3359,21 +3538,56 @@ impl EditorApp {
         }
     }
 
-    fn explorer_header_menu(&mut self, ui: &mut egui::Ui) {
-        let mut action = None;
-        let response = ui.response();
-        egui::Popup::context_menu(&response).show(|ui| {
+    /// The `…` button in the explorer header.
+    ///
+    /// It used to open a context menu, which only a right click or a long
+    /// press reaches; on a phone that reads as a dead button. `Popup::menu`
+    /// opens on a plain tap.
+    fn explorer_header_menu(&mut self, response: &egui::Response) {
+        let mut action: Option<&'static str> = None;
+        let active = self.open.get(self.active).map(|doc| doc.path.clone());
+        let active_name = active
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        egui::Popup::menu(response).show(|ui| {
+            ui.set_min_width(210.0);
             if ui.button("New File…").clicked() {
                 action = Some("new-file");
             }
             if ui.button("New Folder…").clicked() {
                 action = Some("new-folder");
             }
+            ui.separator();
+            let label = match &active_name {
+                Some(name) => format!("Rename {name}…"),
+                None => "Rename…".to_string(),
+            };
+            if ui
+                .add_enabled(active.is_some(), egui::Button::new(label))
+                .clicked()
+            {
+                action = Some("rename");
+            }
+            let label = match &active_name {
+                Some(name) => format!("Delete {name}"),
+                None => "Delete File".to_string(),
+            };
+            if ui
+                .add_enabled(active.is_some(), egui::Button::new(label))
+                .clicked()
+            {
+                action = Some("delete");
+            }
+            ui.separator();
             if ui.button("Refresh Explorer").clicked() {
                 action = Some("refresh");
             }
             if ui.button("Collapse Folders").clicked() {
                 action = Some("collapse");
+            }
+            if ui.button("Add Folder to Workspace…").clicked() {
+                action = Some("add-folder");
             }
         });
         match action {
@@ -3385,16 +3599,39 @@ impl EditorApp {
                 let root = self.root.clone();
                 self.create_entry(&root, true);
             }
+            Some("rename") => self.rename_active_file(),
+            Some("delete") => self.delete_active_file(),
             Some("refresh") => {
                 self.refresh_tree();
                 self.notify("Explorer refreshed");
             }
             Some("collapse") => {
-                ui.ctx().data_mut(|data| data.clear());
+                self.collapse_folders();
                 self.notify("Folders collapsed");
+            }
+            Some("add-folder") => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::AddFolder));
             }
             _ => {}
         }
+    }
+
+    /// Close every expanded folder in the tree.
+    fn collapse_folders(&mut self) {
+        let options = TreeOptions {
+            excludes: self.settings.file_excludes(),
+            ..Default::default()
+        };
+        self.trees = self
+            .folders
+            .iter()
+            .filter_map(|folder| {
+                file_tree(&folder.path, &options)
+                    .ok()
+                    .map(|tree| (folder.path.clone(), tree))
+            })
+            .collect();
     }
 
     /// Create a file or folder next to `parent` with a generated name.
@@ -3425,49 +3662,43 @@ impl EditorApp {
         match result {
             Ok(()) => {
                 self.refresh_tree();
-                if !folder {
-                    self.open_path(&path);
-                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                if folder {
+                    // A folder called `new-folder1` is no use to anyone: ask
+                    // for the real name straight away.
+                    self.rename_entry(&path);
+                } else {
+                    self.open_path(&path);
+                }
                 self.notify(format!("Created {name}"));
             }
             Err(error) => self.notify(format!("Could not create: {error}")),
         }
     }
 
+    /// Ask for a new name; the rename itself happens in the dialog.
     fn rename_entry(&mut self, path: &Path) {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             return;
         };
-        let new_name = if name.contains("-renamed") {
-            name.clone()
-        } else if let Some((stem, ext)) = name.rsplit_once('.') {
-            format!("{stem}-renamed.{ext}")
-        } else {
-            format!("{name}-renamed")
-        };
-        let target = path.with_file_name(new_name);
-        match std::fs::rename(path, &target) {
-            Ok(()) => {
-                if let Some(index) = self.open.iter().position(|doc| doc.path == path) {
-                    self.open.remove(index);
-                    self.active = self.active.min(self.open.len().saturating_sub(1));
-                }
-                self.refresh_tree();
-                let name = target
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.notify(format!("Renamed to {name}"));
-            }
-            Err(error) => self.notify(format!("Rename failed: {error}")),
-        }
+        self.dialog = Some(Dialog::Rename {
+            path: path.to_path_buf(),
+            name,
+        });
+        self.dialog_focus = true;
     }
 
+    /// Ask before deleting: a phone has no undo, and a mis-tap would be final.
     fn delete_entry(&mut self, path: &Path) {
+        self.dialog = Some(Dialog::Delete {
+            path: path.to_path_buf(),
+        });
+    }
+
+    fn perform_delete(&mut self, path: &Path) {
         let result = if path.is_dir() {
             std::fs::remove_dir_all(path)
         } else {
@@ -3477,6 +3708,9 @@ impl EditorApp {
             Ok(()) => {
                 self.open.retain(|doc| doc.path != path);
                 self.active = self.active.min(self.open.len().saturating_sub(1));
+                if self.open.is_empty() {
+                    self.show_welcome = true;
+                }
                 self.refresh_tree();
                 self.needs_job = true;
                 let name = path
@@ -3487,6 +3721,23 @@ impl EditorApp {
             }
             Err(error) => self.notify(format!("Delete failed: {error}")),
         }
+    }
+
+    /// Delete the file in the active editor, after confirming.
+    fn delete_active_file(&mut self) {
+        let Some(path) = self.open.get(self.active).map(|doc| doc.path.clone()) else {
+            self.notify("No file is open");
+            return;
+        };
+        self.delete_entry(&path);
+    }
+
+    fn rename_active_file(&mut self) {
+        let Some(path) = self.open.get(self.active).map(|doc| doc.path.clone()) else {
+            self.notify("No file is open");
+            return;
+        };
+        self.rename_entry(&path);
     }
 
     fn search_view(&mut self, ui: &mut egui::Ui) {
@@ -3631,7 +3882,8 @@ impl EditorApp {
                         egui::Id::new(("tab-close", slot)),
                         egui::Sense::click(),
                     );
-                    if selected || response.hovered() || close_response.hovered() {
+                    let touch = cfg!(target_os = "android");
+                    if touch || selected || response.hovered() || close_response.hovered() {
                         if close_response.hovered() {
                             ui.painter().rect_filled(close_rect, 3.0, colors.hover);
                         }
@@ -3692,6 +3944,23 @@ impl EditorApp {
                     if ui.button("Reveal in Explorer").clicked() {
                         editor_action = Some(("reveal", 0));
                     }
+                    ui.separator();
+                    let dirty = self.open.get(self.active).is_some_and(|doc| doc.dirty);
+                    if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
+                        editor_action = Some(("save", 0));
+                    }
+                    if ui
+                        .add_enabled(!self.open.is_empty(), egui::Button::new("Rename File…"))
+                        .clicked()
+                    {
+                        editor_action = Some(("rename", 0));
+                    }
+                    if ui
+                        .add_enabled(!self.open.is_empty(), egui::Button::new("Delete File…"))
+                        .clicked()
+                    {
+                        editor_action = Some(("delete", 0));
+                    }
                 });
                 if let Some((kind, index)) = editor_action {
                     match kind {
@@ -3711,6 +3980,9 @@ impl EditorApp {
                             };
                         }
                         "close-all" => self.run_command("workbench.action.closeAllEditors"),
+                        "save" => self.save(false),
+                        "rename" => self.rename_active_file(),
+                        "delete" => self.delete_active_file(),
                         _ => self.show_activity(Activity::Explorer),
                     }
                 }
@@ -5930,7 +6202,10 @@ impl EditorApp {
         egui::Window::new("Files")
             .collapsible(false)
             .resizable(true)
-            .default_size([560.0, 520.0])
+            .default_size([
+                (ctx.content_rect().width() - 32.0).clamp(280.0, 560.0),
+                (ctx.content_rect().height() - 96.0).clamp(320.0, 520.0),
+            ])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -5939,15 +6214,43 @@ impl EditorApp {
                         .clicked()
                     {
                         if let Some(parent) = browser.dir.parent() {
-                            browser.dir = parent.to_path_buf();
-                            browser.refresh();
+                            let parent = parent.to_path_buf();
+                            browser.navigate(parent);
                         }
                     }
-                    ui.label(browser.dir.display().to_string());
+                    let go = ui
+                        .add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::TextEdit::singleline(&mut browser.path_edit)
+                                .hint_text("type a path"),
+                        )
+                        .lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if go {
+                        let typed = PathBuf::from(browser.path_edit.trim());
+                        if typed.is_dir() {
+                            browser.navigate(typed);
+                        } else {
+                            self.status = format!("Not a folder: {}", typed.display());
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let paths = ascode_platform::PlatformPaths::resolve();
+                    let places = [
+                        ("Workspace", self.root.clone()),
+                        ("App data", paths.data_dir.clone()),
+                        ("Cache", paths.cache_dir.clone()),
+                    ];
+                    for (label, path) in places {
+                        if ui.small_button(label).clicked() && path.is_dir() {
+                            browser.navigate(path);
+                        }
+                    }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(300.0)
+                    .max_height((ui.available_height() - 120.0).max(160.0))
                     .show(ui, |ui| {
                         if browser.entries.is_empty() {
                             ui.label("Empty folder");
@@ -5963,8 +6266,7 @@ impl EditorApp {
                                 .clicked()
                             {
                                 if is_dir {
-                                    browser.dir = path;
-                                    browser.refresh();
+                                    browser.navigate(path);
                                 } else {
                                     open_file = Some(path);
                                 }
@@ -6010,14 +6312,18 @@ impl EditorApp {
                         }
                     }
                     if ui
-                        .add_sized([110.0, 32.0], egui::Button::new("Create dir"))
+                        .add_sized([110.0, 32.0], egui::Button::new("Create folder"))
                         .clicked()
                     {
                         let name = browser.new_name.trim().to_string();
                         if !name.is_empty() {
                             let path = browser.dir.join(&name);
                             match std::fs::create_dir_all(&path) {
-                                Ok(()) => browser.refresh(),
+                                Ok(()) => {
+                                    browser.new_name.clear();
+                                    browser.refresh();
+                                    self.status = format!("Created folder {}", path.display());
+                                }
                                 Err(error) => self.status = format!("mkdir failed: {error}"),
                             }
                         }
@@ -6501,6 +6807,7 @@ fn save_settings(settings: &Settings) {
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let rect = ctx.content_rect();
+        self.narrow = rect.width() < 600.0;
         if rect != self.last_rect {
             self.last_rect = rect;
             log::info!("content_rect now {rect:?}");

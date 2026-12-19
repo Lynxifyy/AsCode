@@ -104,7 +104,9 @@ impl NativeRepo {
             || name.contains('^')
             || name.contains(':')
         {
-            return Err(GitError::Parse(format!("{name:?} is not a valid branch name")));
+            return Err(GitError::Parse(format!(
+                "{name:?} is not a valid branch name"
+            )));
         }
         if self.resolve_ref(&format!("refs/heads/{name}")).is_some() {
             return Err(GitError::Parse(format!("branch {name} already exists")));
@@ -383,8 +385,8 @@ impl NativeRepo {
                 if data.len() < 8 + 1024 {
                     continue;
                 }
-                let count = u32::from_be_bytes(data[8 + 255 * 4..8 + 256 * 4].try_into().unwrap())
-                    as usize;
+                let count =
+                    u32::from_be_bytes(data[8 + 255 * 4..8 + 256 * 4].try_into().unwrap()) as usize;
                 for index in 0..count {
                     let start = 8 + 1024 + index * 20;
                     let Some(raw) = data.get(start..start + 20) else {
@@ -623,7 +625,9 @@ impl NativeRepo {
                 } else {
                     format!("{prefix}/{name}")
                 };
-                let Ok(kind) = entry.file_type() else { continue };
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
                 if kind.is_dir() {
                     if ignores.is_ignored(&rel, true) {
                         continue;
@@ -696,7 +700,11 @@ impl NativeRepo {
             };
             let old_bytes = old.map(|_| read(old)).unwrap_or_default();
             let new_bytes = new.map(|_| read(new)).unwrap_or_default();
-            text.push_str(&render_file_diff(&path, old.map(|_| old_bytes.as_slice()), new.map(|_| new_bytes.as_slice())));
+            text.push_str(&render_file_diff(
+                &path,
+                old.map(|_| old_bytes.as_slice()),
+                new.map(|_| new_bytes.as_slice()),
+            ));
         }
         Ok(diff::parse(&text))
     }
@@ -721,7 +729,12 @@ impl NativeRepo {
             if old_oid == Some(*new_oid) {
                 continue;
             }
-            let read = |oid: Oid| odb.read(&oid).ok().map(|(_, data)| data).unwrap_or_default();
+            let read = |oid: Oid| {
+                odb.read(&oid)
+                    .ok()
+                    .map(|(_, data)| data)
+                    .unwrap_or_default()
+            };
             let old_bytes = old_oid.map(read);
             let new_bytes = read(*new_oid);
             text.push_str(&render_file_diff(
@@ -940,11 +953,7 @@ fn write_tree_level(odb: &Odb, files: &[(Vec<String>, Oid, u32)]) -> Result<Oid,
     odb.write(Kind::Tree, &data)
 }
 
-fn collect_refs(
-    dir: &Path,
-    prefix: &str,
-    out: &mut BTreeMap<String, Oid>,
-) -> Result<(), GitError> {
+fn collect_refs(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Oid>) -> Result<(), GitError> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
     };
@@ -980,10 +989,7 @@ fn read_blob(path: &Path) -> Result<(Vec<u8>, u32), GitError> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         let target = fs::read_link(path)?;
-        Ok((
-            target.to_string_lossy().as_bytes().to_vec(),
-            0o120000,
-        ))
+        Ok((target.to_string_lossy().as_bytes().to_vec(), 0o120000))
     } else {
         let executable = is_executable(&metadata);
         Ok((
@@ -1137,9 +1143,7 @@ impl Config {
         self.entries
             .iter()
             .rev()
-            .find(|(s, sub, k, _)| {
-                s == section && k == key && sub.as_deref() == subsection
-            })
+            .find(|(s, sub, k, _)| s == section && k == key && sub.as_deref() == subsection)
             .map(|(_, _, _, value)| value.clone())
     }
 
@@ -1339,14 +1343,16 @@ fn backtrack(trace: &[Vec<isize>], offset: isize, x: isize, y: isize) -> Vec<Op>
         let v = &trace[depth as usize];
         let k = x - y;
         let index = (k + offset) as usize;
-        let previous = if k == -depth
-            || (k != depth && v[index - 1] < v[index + 1])
-        {
+        let previous = if k == -depth || (k != depth && v[index - 1] < v[index + 1]) {
             k + 1
         } else {
             k - 1
         };
-        let previous_x = if depth == 0 { 0 } else { v[(previous + offset) as usize] };
+        let previous_x = if depth == 0 {
+            0
+        } else {
+            v[(previous + offset) as usize]
+        };
         let previous_y = previous_x - previous;
         while x > previous_x && y > previous_y {
             ops.push(Op::Keep);

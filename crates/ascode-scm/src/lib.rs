@@ -156,6 +156,36 @@ impl Repo {
         }
     }
 
+    /// Every repository the workspace root should show.
+    ///
+    /// The folder itself may be a repository, or it may be a container holding
+    /// several (the common case on a phone: one app data folder, one project
+    /// per subfolder). VS Code lists those in a picker instead of saying "no
+    /// repository", and so do we.
+    pub fn find_repos(root: &Path) -> Vec<Repo> {
+        if let Some(repo) = Repo::discover(root) {
+            return vec![repo];
+        }
+        let Ok(read) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = read
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .filter(|path| {
+                !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            })
+            .collect();
+        dirs.sort();
+        dirs.into_iter()
+            .filter(|dir| dir.join(".git").exists())
+            .map(|dir| Repo::open(&dir))
+            .collect()
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

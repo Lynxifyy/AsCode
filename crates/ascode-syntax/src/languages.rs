@@ -22,6 +22,8 @@ pub enum LanguageId {
     Yaml,
     Xml,
     Sql,
+    Lua,
+    Luau,
     PlainText,
 }
 
@@ -45,6 +47,8 @@ impl LanguageId {
             LanguageId::Yaml => "yaml",
             LanguageId::Xml => "xml",
             LanguageId::Sql => "sql",
+            LanguageId::Lua => "lua",
+            LanguageId::Luau => "luau",
             LanguageId::PlainText => "plaintext",
         }
     }
@@ -69,6 +73,8 @@ impl LanguageId {
             LanguageId::Yaml => "YAML",
             LanguageId::Xml => "XML",
             LanguageId::Sql => "SQL",
+            LanguageId::Lua => "Lua",
+            LanguageId::Luau => "Luau",
             LanguageId::PlainText => "Plain Text",
         }
     }
@@ -92,6 +98,8 @@ impl LanguageId {
             "yaml" | "yml" => LanguageId::Yaml,
             "xml" => LanguageId::Xml,
             "sql" => LanguageId::Sql,
+            "lua" => LanguageId::Lua,
+            "luau" => LanguageId::Luau,
             "plaintext" | "text" => LanguageId::PlainText,
             _ => return None,
         })
@@ -118,6 +126,8 @@ pub fn all_language_ids() -> Vec<LanguageId> {
         LanguageId::Yaml,
         LanguageId::Xml,
         LanguageId::Sql,
+        LanguageId::Lua,
+        LanguageId::Luau,
         LanguageId::PlainText,
     ]
 }
@@ -144,6 +154,8 @@ pub fn language_id_for_path(path: &str) -> LanguageId {
         "yml" | "yaml" => LanguageId::Yaml,
         "xml" | "svg" | "plist" | "xsd" | "xsl" => LanguageId::Xml,
         "sql" => LanguageId::Sql,
+        "lua" => LanguageId::Lua,
+        "luau" => LanguageId::Luau,
         _ => match name {
             "Dockerfile" | "Makefile" | "CMakeLists.txt" => LanguageId::Shell,
             "Cargo.lock" => LanguageId::Toml,
@@ -515,6 +527,92 @@ const SQL_KEYWORDS: &[&str] = &[
     "returning",
 ];
 
+const LUA_KEYWORDS: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in",
+    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+];
+
+/// Luau keeps Lua's keywords and adds its own.
+const LUAU_KEYWORDS: &[&str] = &[
+    "and", "break", "continue", "declare", "do", "else", "elseif", "end", "export", "false", "for",
+    "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
+    "type", "until", "while",
+];
+
+const LUA_TYPES: &[&str] = &[
+    "assert",
+    "collectgarbage",
+    "coroutine",
+    "debug",
+    "dofile",
+    "error",
+    "getmetatable",
+    "io",
+    "ipairs",
+    "load",
+    "loadfile",
+    "math",
+    "next",
+    "os",
+    "pairs",
+    "pcall",
+    "print",
+    "rawequal",
+    "rawget",
+    "rawlen",
+    "rawset",
+    "require",
+    "select",
+    "setmetatable",
+    "string",
+    "table",
+    "tonumber",
+    "tostring",
+    "type",
+    "unpack",
+    "utf8",
+    "xpcall",
+];
+
+const LUAU_TYPES: &[&str] = &[
+    "any",
+    "assert",
+    "boolean",
+    "buffer",
+    "collectgarbage",
+    "coroutine",
+    "debug",
+    "error",
+    "getmetatable",
+    "ipairs",
+    "math",
+    "never",
+    "next",
+    "number",
+    "os",
+    "pairs",
+    "pcall",
+    "print",
+    "rawequal",
+    "rawget",
+    "rawlen",
+    "rawset",
+    "require",
+    "select",
+    "setmetatable",
+    "string",
+    "table",
+    "task",
+    "thread",
+    "tonumber",
+    "tostring",
+    "typeof",
+    "unknown",
+    "utf8",
+    "vector",
+    "xpcall",
+];
+
 impl SyntaxSpec {
     fn for_id(id: LanguageId) -> Self {
         match id {
@@ -672,6 +770,28 @@ impl SyntaxSpec {
                 single_quotes: true,
                 backticks: false,
             },
+            LanguageId::Lua => SyntaxSpec {
+                id,
+                keywords: LUA_KEYWORDS,
+                types: LUA_TYPES,
+                line_comment: "--",
+                block_comment: Some(("--[[", "]]")),
+                attributes: false,
+                decorators: false,
+                single_quotes: true,
+                backticks: false,
+            },
+            LanguageId::Luau => SyntaxSpec {
+                id,
+                keywords: LUAU_KEYWORDS,
+                types: LUAU_TYPES,
+                line_comment: "--",
+                block_comment: Some(("--[[", "]]")),
+                attributes: false,
+                decorators: false,
+                single_quotes: true,
+                backticks: true,
+            },
             _ => SyntaxSpec {
                 id: LanguageId::PlainText,
                 keywords: &[],
@@ -725,6 +845,33 @@ impl SyntaxLanguage {
             spec: SyntaxSpec::json(),
         }
     }
+}
+
+/// `[[`, `[=[`, `[==[` … Returns bytes consumed and the level (1-based).
+fn long_bracket_open(text: &str) -> Option<(usize, u16)> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut level = 0usize;
+    while bytes.get(1 + level) == Some(&b'=') {
+        level += 1;
+    }
+    if bytes.get(1 + level) == Some(&b'[') {
+        Some((level + 2, level as u16 + 1))
+    } else {
+        None
+    }
+}
+
+/// Bytes up to and including the `]=*]` that closes `level`.
+fn long_bracket_close(text: &str, level: u16) -> Option<usize> {
+    let mut needle = String::from("]");
+    for _ in 1..level {
+        needle.push('=');
+    }
+    needle.push(']');
+    text.find(&needle).map(|pos| pos + needle.len())
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -797,6 +944,28 @@ impl Language for SyntaxLanguage {
             }
         }
 
+        // Finish a Lua long bracket opened on an earlier line.
+        let long_brackets = matches!(self.spec.id, LanguageId::Lua | LanguageId::Luau);
+        if long_brackets && state.long_level > 0 {
+            let kind = if state.long_comment {
+                TokenKind::Comment
+            } else {
+                TokenKind::String
+            };
+            match long_bracket_close(line, state.long_level) {
+                Some(stop) => {
+                    tokens.push(Token::new(kind, &line[..stop], 0));
+                    state.long_level = 0;
+                    state.long_comment = false;
+                    i = stop;
+                }
+                None => {
+                    tokens.push(Token::new(kind, line, 0));
+                    return (tokens, state);
+                }
+            }
+        }
+
         while i < bytes.len() {
             let rest = &line[i..];
             let c = rest.chars().next().unwrap();
@@ -808,6 +977,26 @@ impl Language for SyntaxLanguage {
                 }
                 tokens.push(Token::new(TokenKind::Plain, &line[start..i], start));
                 continue;
+            }
+
+            // Lua comments nest brackets: `--[[ ... ]]`, `--[==[ ... ]==]`.
+            if long_brackets && rest.starts_with("--") {
+                if let Some((consumed, level)) = long_bracket_open(&rest[2..]) {
+                    match long_bracket_close(&rest[2 + consumed..], level) {
+                        Some(stop) => {
+                            let end = i + 2 + consumed + stop;
+                            tokens.push(Token::new(TokenKind::Comment, &line[i..end], i));
+                            i = end;
+                        }
+                        None => {
+                            tokens.push(Token::new(TokenKind::Comment, &line[i..], i));
+                            state.long_level = level;
+                            state.long_comment = true;
+                            return (tokens, state);
+                        }
+                    }
+                    continue;
+                }
             }
 
             if !self.spec.line_comment.is_empty() && rest.starts_with(self.spec.line_comment) {
@@ -856,6 +1045,25 @@ impl Language for SyntaxLanguage {
                 }
                 tokens.push(Token::new(TokenKind::Attribute, &line[start..i], start));
                 continue;
+            }
+
+            if long_brackets && c == '[' {
+                if let Some((consumed, level)) = long_bracket_open(rest) {
+                    match long_bracket_close(&rest[consumed..], level) {
+                        Some(stop) => {
+                            let end = i + consumed + stop;
+                            tokens.push(Token::new(TokenKind::String, &line[i..end], i));
+                            i = end;
+                        }
+                        None => {
+                            tokens.push(Token::new(TokenKind::String, &line[i..], i));
+                            state.long_level = level;
+                            state.long_comment = false;
+                            return (tokens, state);
+                        }
+                    }
+                    continue;
+                }
             }
 
             let quoted = c == '"'
@@ -1181,5 +1389,97 @@ mod tests {
         assert_eq!(language_for_path("a/b.ts").id(), LanguageId::TypeScript);
         assert_eq!(language_for_path("Cargo.toml").id(), LanguageId::Toml);
         assert_eq!(language_for_path("x.unknown").id(), LanguageId::PlainText);
+    }
+
+    #[test]
+    fn lua_files_are_lua_and_luau() {
+        assert_eq!(language_for_path("src/init.lua").id(), LanguageId::Lua);
+        assert_eq!(language_for_path("src/Module.luau").id(), LanguageId::Luau);
+        assert_eq!(
+            LanguageId::from_name("luau"),
+            Some(LanguageId::Luau),
+            "the status bar picker must offer Luau"
+        );
+        assert!(all_language_ids().contains(&LanguageId::Lua));
+        assert!(all_language_ids().contains(&LanguageId::Luau));
+    }
+
+    #[test]
+    fn lua_keywords_calls_and_strings() {
+        let tokens = lex(
+            LanguageId::Lua,
+            "local function greet(name) return 'hi ' .. tostring(name) end",
+        );
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        assert!(kinds.contains(&TokenKind::Keyword));
+        assert!(tokens
+            .iter()
+            .any(|t| t.text == "function" && t.kind == TokenKind::Keyword));
+        assert!(tokens
+            .iter()
+            .any(|t| t.text == "'hi '" && t.kind == TokenKind::String));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.text == "tostring" && t.kind == TokenKind::Type),
+            "standard library calls are types: {tokens:?}"
+        );
+        assert!(tokens
+            .iter()
+            .any(|t| t.text == "greet" && t.kind == TokenKind::Function));
+        assert!(!tokens.iter().any(|t| t.kind == TokenKind::Comment));
+    }
+
+    #[test]
+    fn lua_long_string_spans_lines() {
+        let lang = language_for_id(LanguageId::Lua);
+        let (tokens, state) = lang.tokenize("local s = [[line one", LineState::default());
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::String);
+        assert!(state.long_level > 0);
+        let (tokens, state) = lang.tokenize("still string]] end", state);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(tokens[0].text, "still string]]");
+        assert_eq!(state.long_level, 0);
+        assert!(tokens
+            .iter()
+            .any(|t| t.text == "end" && t.kind == TokenKind::Keyword));
+    }
+
+    #[test]
+    fn lua_long_comments_any_level() {
+        let lang = language_for_id(LanguageId::Lua);
+        let (tokens, state) = lang.tokenize("--[==[ a comment", LineState::default());
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.long_comment);
+        let (tokens, state) = lang.tokenize("more]==] x = 1", state);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert_eq!(tokens[0].text, "more]==]");
+        assert!(!state.long_comment);
+        assert!(tokens.iter().any(|t| t.text == "x"));
+        // A `--[[` comment on one line closes on the same line.
+        let tokens = lex(LanguageId::Lua, "x = 1 --[[ inline ]] y = 2");
+        let comments: Vec<&str> = tokens
+            .iter()
+            .filter(|t| t.kind == TokenKind::Comment)
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(comments, vec!["--[[ inline ]]"]);
+    }
+
+    #[test]
+    fn luau_type_annotations_and_continue() {
+        let tokens = lex(
+            LanguageId::Luau,
+            "type Point = { x: number } -- a type alias\ncontinue",
+        );
+        assert!(tokens
+            .iter()
+            .any(|t| t.text == "type" && t.kind == TokenKind::Keyword));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Comment));
+        let tokens = lex(LanguageId::Luau, "continue");
+        assert_eq!(tokens[0].kind, TokenKind::Keyword);
+        // Lua itself does not know `continue`.
+        let tokens = lex(LanguageId::Lua, "continue");
+        assert_eq!(tokens[0].kind, TokenKind::Variable);
     }
 }

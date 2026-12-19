@@ -147,12 +147,21 @@ impl LspManager {
         let Some(spec) = self.specs.get(language).cloned() else {
             return;
         };
-        if !binary_on_path(&spec.command) {
+        let Some(program) = resolve_command(&spec.command) else {
             self.states.insert(language.to_string(), State::Failed);
-            self.log
-                .push(format!("{}: `{}` is not installed", language, spec.command));
+            self.log.push(format!(
+                "{}: `{}` is not installed ({}). Set `lsp.servers` in settings.json \
+                 to point at a binary.",
+                language,
+                spec.command,
+                searched_places()
+            ));
             return;
-        }
+        };
+        let spec = ServerSpec {
+            command: program.display().to_string(),
+            args: spec.args,
+        };
         let (sender, receiver) = channel();
         let responses = self.response_tx.clone();
         let language_owned = language.to_string();
@@ -315,6 +324,10 @@ fn configured_servers(settings: &ascode_config::Settings) -> HashMap<String, Ser
         ("go", "gopls", &[]),
         ("c", "clangd", &[]),
         ("cpp", "clangd", &[]),
+        ("lua", "lua-language-server", &[]),
+        ("luau", "luau-lsp", &["lsp"]),
+        ("json", "vscode-json-language-server", &["--stdio"]),
+        ("bash", "bash-language-server", &["start"]),
     ];
     for (language, command, args) in defaults {
         specs.insert(
@@ -354,17 +367,60 @@ fn configured_servers(settings: &ascode_config::Settings) -> HashMap<String, Ser
     specs
 }
 
-fn binary_on_path(command: &str) -> bool {
-    if command.contains('/') {
-        return Path::new(command).is_file();
+/// Directories searched after `PATH`.
+///
+/// Android apps get a `PATH` of `/sbin:/system/bin`, so a language server
+/// installed by the user (Termux, or unpacked into the app's own data dir) is
+/// never on it. The app's `bin/` and `extensions/bin/` are the documented
+/// places to drop a server binary.
+pub fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
     }
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(command);
-        candidate.is_file()
-    })
+    let paths = ascode_platform::PlatformPaths::resolve();
+    dirs.push(paths.data_dir.join("bin"));
+    dirs.push(paths.extensions_dir().join("bin"));
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".cargo/bin"));
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".luarocks/bin"));
+    }
+    // Termux, where a phone user can actually install servers.
+    dirs.push(PathBuf::from("/data/data/com.termux/files/usr/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs.push(PathBuf::from("/data/local/bin"));
+    dirs.retain(|dir| !dir.as_os_str().is_empty());
+    dirs.dedup();
+    dirs
+}
+
+/// The first `command` found on `PATH` or in [`search_dirs`].
+pub fn resolve_command(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    if command.contains('/') {
+        let path = Path::new(command);
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    search_dirs()
+        .into_iter()
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Human-readable list of the places a server is looked for.
+pub fn searched_places() -> String {
+    let dirs: Vec<String> = search_dirs()
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect();
+    format!("looked in {}", dirs.join(", "))
 }
 
 /// `file://` URI for a path, percent-encoding the bytes that need it.

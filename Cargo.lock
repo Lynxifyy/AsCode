@@ -208,6 +208,7 @@ dependencies = [
  "ascode-workspace",
  "eframe",
  "egui",
+ "image",
  "jni 0.21.1",
  "log",
  "ndk-context",
@@ -1180,6 +1181,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

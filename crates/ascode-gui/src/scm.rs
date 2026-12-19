@@ -34,6 +34,10 @@ pub enum Action {
     Refresh,
     /// Create `.git` in the workspace root.
     Init,
+    /// Show another repository found under the workspace root.
+    SelectRepo(usize),
+    /// Look for repositories again (empty state).
+    Rescan,
 }
 
 /// A read-only diff shown in the editor area.
@@ -51,6 +55,10 @@ pub struct PendingDiscard {
 }
 
 pub struct ScmState {
+    /// The workspace root the repositories were discovered from.
+    root: std::path::PathBuf,
+    /// Every repository under that root; the picker shows them when > 1.
+    pub repos: Vec<Repo>,
     pub repo: Option<Repo>,
     pub status: Status,
     pub branches: Vec<Branch>,
@@ -68,11 +76,19 @@ pub struct ScmState {
 
 impl ScmState {
     pub fn new(root: &Path) -> Self {
-        Self::from_repo(root, Repo::discover(root))
+        let repos = Repo::find_repos(root);
+        let mut state = Self::from_repo(root, repos.first().cloned());
+        // `from_repo` keeps only the selected repository; the picker needs
+        // every one that was found.
+        state.repos = repos;
+        state
     }
 
-    pub fn from_repo(_root: &Path, repo: Option<Repo>) -> Self {
+    pub fn from_repo(root: &Path, repo: Option<Repo>) -> Self {
+        let repos: Vec<Repo> = repo.iter().cloned().collect();
         let mut state = ScmState {
+            root: root.to_path_buf(),
+            repos,
             repo,
             status: Status::default(),
             branches: Vec::new(),
@@ -112,14 +128,41 @@ impl ScmState {
         }
     }
 
+    /// Switch to another repository found under the workspace root.
+    pub fn select_repo(&mut self, index: usize) {
+        if let Some(repo) = self.repos.get(index).cloned() {
+            self.repo = Some(repo);
+            self.status = Status::default();
+            self.log.clear();
+            self.stashes.clear();
+            self.refresh();
+        }
+    }
+
     pub fn refresh_if_stale(&mut self, max_age: std::time::Duration) {
         let stale = match self.last_refresh {
             Some(when) => when.elapsed() > max_age,
             None => true,
         };
         if stale {
+            // A repository created or cloned after start-up must appear
+            // without reopening the folder.
+            if self.repos.is_empty() {
+                self.repos = Repo::find_repos(&self.root);
+                if self.repo.is_none() {
+                    self.repo = self.repos.first().cloned();
+                }
+            }
             self.refresh();
         }
+    }
+
+    /// The repository's folder name, for the picker.
+    pub fn repo_label(repo: &Repo) -> String {
+        repo.root()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| repo.root().display().to_string())
     }
 
     pub fn current_branch(&self) -> String {
@@ -265,7 +308,8 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(
-                    "Sources, diffs and history work best inside a repository.",
+                    "This folder has no .git, and none of the folders inside it do either. \
+                     Open the project folder, or start a repository here.",
                 )
                 .size(11.0)
                 .color(colors.muted),
@@ -274,8 +318,41 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
             if ui.button("Initialize Repository").clicked() {
                 action = Some(Action::Init);
             }
+            ui.add_space(6.0);
+            if ui.button("Scan again").clicked() {
+                action = Some(Action::Rescan);
+            }
         });
         return action;
+    }
+
+    // More than one repository under the root: VS Code lists them, so a phone
+    // workspace holding several projects is usable.
+    if state.repos.len() > 1 {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            let current = state
+                .repo
+                .as_ref()
+                .map(ScmState::repo_label)
+                .unwrap_or_default();
+            egui::ComboBox::from_id_salt("scm-repository")
+                .selected_text(egui::RichText::new(current).size(12.0))
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for (index, repo) in state.repos.clone().iter().enumerate() {
+                        let label = ScmState::repo_label(repo);
+                        let selected = state
+                            .repo
+                            .as_ref()
+                            .is_some_and(|current| current.root() == repo.root());
+                        if ui.selectable_label(selected, label).clicked() {
+                            action = Some(Action::SelectRepo(index));
+                        }
+                    }
+                });
+        });
     }
 
     // Branch bar.
