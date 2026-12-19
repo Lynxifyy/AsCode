@@ -229,6 +229,20 @@ impl TextBuffer {
     }
 
     pub fn replace(&mut self, range: Range, text: &str) -> AppliedEdit {
+        self.replace_with(range, text, false)
+    }
+
+    /// Replace as part of typing: consecutive keystrokes join one undo step.
+    pub fn replace_typing(&mut self, range: Range, text: &str) -> AppliedEdit {
+        self.replace_with(range, text, true)
+    }
+
+    /// Close the current typing group so the next edit starts a new undo step.
+    pub fn break_undo_group(&mut self) {
+        self.undo.break_group();
+    }
+
+    fn replace_with(&mut self, range: Range, text: &str, typing: bool) -> AppliedEdit {
         let text = self.prepare_text(text);
         let range = range.normalized();
         let before = self.cursors.clone();
@@ -250,7 +264,7 @@ impl TextBuffer {
             removed,
             inserted: text,
         };
-        self.record(vec![edit.clone()], before, false);
+        self.record(vec![edit.clone()], before, typing);
         edit
     }
 
@@ -368,13 +382,14 @@ impl TextBuffer {
 
     fn record(&mut self, edits: Vec<AppliedEdit>, before: CursorSet, coalesce_typing: bool) {
         let after = self.cursors.clone();
-        if coalesce_typing && self.try_coalesce(&edits) {
+        if coalesce_typing && self.undo.group_open() && self.try_coalesce(&edits) {
             if let Some(last) = self.undo.last_mut() {
                 last.selection_after = after;
             }
             return;
         }
         self.undo.push(Transaction::new(edits, before, after));
+        self.undo.set_group_open(coalesce_typing);
     }
 
     /// Merge a one-character insert into the previous transaction so typing
@@ -616,6 +631,51 @@ mod tests {
         assert_eq!(buf.undo_len(), 1);
         buf.undo().unwrap();
         assert_eq!(buf.text(), "");
+    }
+
+    #[test]
+    fn typing_through_replace_coalesces_into_one_undo_step() {
+        let mut buf = TextBuffer::new("");
+        for ch in "fn x".chars() {
+            let at = buf.position_at(buf.len_bytes());
+            buf.replace_typing(Range::new(at, at), &ch.to_string());
+        }
+        assert_eq!(buf.text(), "fn x");
+        assert_eq!(buf.undo_len(), 1);
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "");
+        buf.redo().unwrap();
+        assert_eq!(buf.text(), "fn x");
+    }
+
+    #[test]
+    fn a_caret_move_breaks_the_typing_group() {
+        let mut buf = TextBuffer::new("");
+        let at = buf.position_at(0);
+        buf.replace_typing(Range::new(at, at), "a");
+        let at = buf.position_at(buf.len_bytes());
+        buf.replace_typing(Range::new(at, at), "b");
+        buf.break_undo_group();
+        let at = buf.position_at(buf.len_bytes());
+        buf.replace_typing(Range::new(at, at), "c");
+        assert_eq!(buf.undo_len(), 2);
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "ab");
+    }
+
+    #[test]
+    fn a_newline_ends_the_typing_group() {
+        let mut buf = TextBuffer::new("");
+        let at = buf.position_at(0);
+        buf.replace_typing(Range::new(at, at), "a");
+        let at = buf.position_at(buf.len_bytes());
+        buf.replace_typing(Range::new(at, at), "\n");
+        let at = buf.position_at(buf.len_bytes());
+        buf.replace_typing(Range::new(at, at), "b");
+        // `a`, the newline and `b` are three steps: a newline never joins.
+        assert_eq!(buf.undo_len(), 3);
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "a\n");
     }
 
     #[test]

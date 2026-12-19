@@ -283,7 +283,8 @@ impl OpenDocument {
         let replacement: String = self.text[start_byte..new_end].to_string();
         let start = self.buffer.position_at(start_byte);
         let end = self.buffer.position_at(old_end);
-        self.buffer.replace(Range::new(start, end), &replacement);
+        self.buffer
+            .replace_typing(Range::new(start, end), &replacement);
         self.dirty = true;
         self.rehighlight();
     }
@@ -1426,6 +1427,7 @@ impl EditorApp {
             doc.path = target;
         }
         let text = doc.buffer.text();
+        doc.buffer.break_undo_group();
         let mut saved = None;
         match ascode_platform::write_atomic(&doc.path, text.as_bytes()) {
             Ok(()) => {
@@ -1588,28 +1590,22 @@ impl EditorApp {
             "undo" => {
                 if let Some(doc) = self.open.get_mut(doc_index) {
                     doc.buffer.undo();
-                    doc.text = doc.buffer.text();
-                    doc.dirty = true;
-                    doc.rehighlight();
                 }
+                self.after_buffer_edit(doc_index);
             }
             "redo" => {
                 if let Some(doc) = self.open.get_mut(doc_index) {
                     doc.buffer.redo();
-                    doc.text = doc.buffer.text();
-                    doc.dirty = true;
-                    doc.rehighlight();
                 }
+                self.after_buffer_edit(doc_index);
             }
             "editor.action.commentLine" => {
                 if let Some(doc) = self.open.get_mut(doc_index) {
                     let cursors = doc.buffer.cursors().clone();
                     let token = doc.highlighter.line_comment().to_string();
                     ops::toggle_comment(&mut doc.buffer, &cursors, &token);
-                    doc.text = doc.buffer.text();
-                    doc.dirty = true;
-                    doc.rehighlight();
                 }
+                self.after_buffer_edit(doc_index);
             }
             "editor.action.moveLinesUpAction" => self.line_op(ops::move_lines_up),
             "editor.action.moveLinesDownAction" => self.line_op(ops::move_lines_down),
@@ -1684,15 +1680,37 @@ impl EditorApp {
         let _ = font_size;
     }
 
+    /// Publish a buffer a command rewrote: the editor text, the caret, the
+    /// highlighting job and the language server all have to hear about it.
+    fn after_buffer_edit(&mut self, doc_index: usize) {
+        let mut caret = None;
+        if let Some(doc) = self.open.get_mut(doc_index) {
+            doc.text = doc.buffer.text();
+            doc.dirty = true;
+            doc.rehighlight();
+            let position = doc.buffer.cursors().primary().active;
+            caret = Some((
+                caret_of(&doc.text, position.line, position.character),
+                position,
+            ));
+        }
+        self.needs_job = true;
+        self.lsp_dirty = true;
+        self.lsp_change_at = Some(std::time::Instant::now());
+        if let Some((index, position)) = caret {
+            self.caret_char = index;
+            self.pending_caret = Some(index);
+            self.cursor = position;
+        }
+    }
+
     fn line_op(&mut self, op: impl Fn(&mut TextBuffer, &CursorSet) -> CursorSet) {
         if let Some(doc) = self.open.get_mut(self.active) {
             let cursors = doc.buffer.cursors().clone();
             let next = op(&mut doc.buffer, &cursors);
             doc.buffer.set_cursors(next);
-            doc.text = doc.buffer.text();
-            doc.dirty = true;
-            doc.rehighlight();
         }
+        self.after_buffer_edit(self.active);
     }
 
     fn select_next_occurrence(&mut self) {
@@ -2322,9 +2340,6 @@ impl EditorApp {
                     let end = doc.buffer.position_at(doc.text.len());
                     doc.buffer
                         .set_cursors(CursorSet::single(Selection::new(Position::ZERO, end)));
-                    doc.text = doc.buffer.text();
-                    doc.dirty = true;
-                    doc.rehighlight();
                     self.needs_job = true;
                 }
             }
@@ -4976,6 +4991,7 @@ impl EditorApp {
         // over the widget's, which still reports the cursor it had when it
         // drew. Reading it back would undo the move and make the next
         // keystroke land one character short.
+        let edited = output.response.changed();
         let mut applied = None;
         if active {
             if let Some(at) = self.pending_caret.take() {
@@ -5057,7 +5073,7 @@ impl EditorApp {
             }
         }
 
-        if output.response.changed() {
+        if edited {
             self.needs_job = true;
             self.text_changed = true;
             self.lsp_dirty = true;
@@ -5072,6 +5088,12 @@ impl EditorApp {
         if active {
             if let Some(range) = output.cursor_range {
                 if applied.is_none() {
+                    // A caret move without an edit ends the typing group; a
+                    // keystroke that egui inserted itself must not, or every
+                    // character would undo on its own.
+                    if !edited && range.primary.index != self.caret_char {
+                        doc.buffer.break_undo_group();
+                    }
                     self.caret_char = range.primary.index;
                 }
                 self.caret_screen = Some(caret_rect);

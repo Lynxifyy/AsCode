@@ -30,6 +30,9 @@ pub struct UndoStack {
     undo: Vec<Transaction>,
     redo: Vec<Transaction>,
     limit: usize,
+    /// Whether the next typing edit may join the last transaction, so a run of
+    /// keystrokes undoes in one step and a caret move starts a new one.
+    group_open: bool,
 }
 
 impl Default for UndoStack {
@@ -38,6 +41,7 @@ impl Default for UndoStack {
             undo: Vec::new(),
             redo: Vec::new(),
             limit: 512,
+            group_open: false,
         }
     }
 }
@@ -48,10 +52,12 @@ impl UndoStack {
             undo: Vec::new(),
             redo: Vec::new(),
             limit: limit.max(1),
+            group_open: false,
         }
     }
 
     pub fn push(&mut self, transaction: Transaction) {
+        self.group_open = false;
         self.redo.clear();
         self.undo.push(transaction);
         if self.undo.len() > self.limit {
@@ -59,13 +65,28 @@ impl UndoStack {
         }
     }
 
+    /// Close the current typing group, so the next edit starts a new step.
+    pub fn break_group(&mut self) {
+        self.group_open = false;
+    }
+
+    pub fn group_open(&self) -> bool {
+        self.group_open
+    }
+
+    pub fn set_group_open(&mut self, open: bool) {
+        self.group_open = open;
+    }
+
     pub fn undo(&mut self) -> Option<Transaction> {
+        self.group_open = false;
         let transaction = self.undo.pop()?;
         self.redo.push(transaction.clone());
         Some(transaction)
     }
 
     pub fn redo(&mut self) -> Option<Transaction> {
+        self.group_open = false;
         let transaction = self.redo.pop()?;
         self.undo.push(transaction.clone());
         Some(transaction)
@@ -94,5 +115,6 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.group_open = false;
     }
 }
