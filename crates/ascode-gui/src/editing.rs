@@ -111,6 +111,103 @@ pub fn closing_for(open: char) -> Option<char> {
     }
 }
 
+/// The buffer after typing, and where the caret ends up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Typing {
+    pub text: String,
+    pub caret: usize,
+}
+
+/// Characters that close themselves: typing one in front of its own twin moves
+/// the caret over it instead of inserting a second one.
+fn types_over(c: char) -> bool {
+    matches!(c, ')' | ']' | '}' | '"' | '\'' | '`')
+}
+
+/// Apply one batch of typed characters (and `enter`) at `caret`.
+///
+/// This is the whole auto-close contract: pairs close themselves, a typed
+/// closer steps over the one the editor inserted, `}` on a blank line dedents,
+/// and a newline copies the previous line's indent. It is a pure function so
+/// the rules can be tested without an egui frame.
+pub fn type_into(
+    text: &str,
+    caret: usize,
+    typed: &[char],
+    enter: bool,
+    tab_size: u32,
+    use_spaces: bool,
+) -> Typing {
+    let mut text = text.to_string();
+    let mut caret = caret.min(text.chars().count());
+    if enter {
+        let chars: Vec<char> = text.chars().collect();
+        let line_start = chars[..caret]
+            .iter()
+            .rposition(|c| *c == '\n')
+            .map(|at| at + 1)
+            .unwrap_or(0);
+        let line: String = chars[line_start..caret].iter().collect();
+        let indent = auto_indent(&line, tab_size, use_spaces);
+        let insert = format!("\n{indent}");
+        let mut new = String::with_capacity(text.len() + insert.len());
+        new.extend(chars[..caret].iter());
+        new.push_str(&insert);
+        new.extend(chars[caret..].iter());
+        text = new;
+        caret += insert.chars().count();
+    }
+    for &c in typed {
+        let chars: Vec<char> = text.chars().collect();
+        caret = caret.min(chars.len());
+        let line_start = chars[..caret]
+            .iter()
+            .rposition(|ch| *ch == '\n')
+            .map(|at| at + 1)
+            .unwrap_or(0);
+        let line_prefix: String = chars[line_start..caret].iter().collect();
+        let at_line_start = line_prefix.chars().all(|ch| ch == ' ' || ch == '\t');
+        if types_over(c) && chars.get(caret) == Some(&c) {
+            // Stepping over a `}` also fixes the indent of the line it closes,
+            // so an auto-inserted brace ends up where a typed one would.
+            if c == '}' && at_line_start && !line_prefix.is_empty() {
+                let dedented = dedent(&line_prefix, tab_size, use_spaces);
+                let mut new = String::with_capacity(text.len());
+                new.extend(chars[..line_start].iter());
+                new.push_str(&dedented);
+                new.extend(chars[caret..].iter());
+                text = new;
+                caret = line_start + dedented.chars().count() + 1;
+            } else {
+                caret += 1;
+            }
+            continue;
+        }
+        if c == '}' && at_line_start && !line_prefix.is_empty() {
+            let dedented = dedent(&line_prefix, tab_size, use_spaces);
+            let mut new = String::with_capacity(text.len() + dedented.len() + 1);
+            new.extend(chars[..line_start].iter());
+            new.push_str(&dedented);
+            new.push('}');
+            new.extend(chars[caret..].iter());
+            text = new;
+            caret = line_start + dedented.chars().count() + 1;
+            continue;
+        }
+        let closes = closing_for(c).filter(|_| should_auto_close(&text, caret, c));
+        let mut new = String::with_capacity(text.len() + 2);
+        new.extend(chars[..caret].iter());
+        new.push(c);
+        if let Some(close) = closes {
+            new.push(close);
+        }
+        new.extend(chars[caret..].iter());
+        text = new;
+        caret += 1;
+    }
+    Typing { text, caret }
+}
+
 /// Whether typing `open` at `caret` should insert the pair.
 ///
 /// Quotes are only closed in front of whitespace, a closer or the end of the
@@ -492,6 +589,81 @@ pub fn matching_brackets(text: &str, caret: usize) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
     use ascode_syntax::Highlighter;
+
+    /// Type one character at a time, the way the workbench feeds keystrokes.
+    fn type_str(text: &str, caret: usize, input: &str) -> Typing {
+        let mut out = Typing {
+            text: text.to_string(),
+            caret,
+        };
+        for c in input.chars() {
+            out = type_into(&out.text, out.caret, &[c], false, 4, true);
+        }
+        out
+    }
+
+    #[test]
+    fn a_typed_closer_steps_over_the_inserted_pair() {
+        let open = type_into("", 0, &['('], false, 4, true);
+        assert_eq!(open.text, "()");
+        assert_eq!(open.caret, 1);
+        let closed = type_into(&open.text, open.caret, &[')'], false, 4, true);
+        assert_eq!(closed.text, "()");
+        assert_eq!(closed.caret, 2);
+    }
+
+    #[test]
+    fn a_typed_quote_steps_over_the_inserted_quote() {
+        let open = type_into("x = ", 4, &['"'], false, 4, true);
+        assert_eq!(open.text, "x = \"\"");
+        assert_eq!(open.caret, 5);
+        let closed = type_into(&open.text, open.caret, &['"'], false, 4, true);
+        assert_eq!(closed.text, "x = \"\"");
+        assert_eq!(closed.caret, 6);
+    }
+
+    #[test]
+    fn typing_a_program_leaves_exactly_what_was_typed() {
+        let program = "fn main() { println!(\"hi\"); }";
+        let typed = type_str("", 0, program);
+        assert_eq!(typed.text, program);
+        assert_eq!(typed.caret, program.chars().count());
+    }
+
+    #[test]
+    fn a_closer_without_a_pair_is_inserted() {
+        let typed = type_into("let x = f(", 10, &[')'], false, 4, true);
+        assert_eq!(typed.text, "let x = f()");
+        assert_eq!(typed.caret, 11);
+    }
+
+    #[test]
+    fn stepping_over_a_brace_also_outdents_it() {
+        let typed = type_into("    if x {\n        }", 19, &['}'], false, 4, true);
+        assert_eq!(typed.text, "    if x {\n    }");
+        assert_eq!(typed.caret, 16);
+    }
+
+    #[test]
+    fn a_closing_brace_on_a_blank_line_dedents() {
+        let typed = type_into("    if x {\n        ", 19, &['}'], false, 4, true);
+        assert_eq!(typed.text, "    if x {\n    }");
+        assert_eq!(typed.caret, 16);
+    }
+
+    #[test]
+    fn enter_copies_the_indent_and_opens_a_block() {
+        let typed = type_into("    if x {", 10, &[], true, 4, true);
+        assert_eq!(typed.text, "    if x {\n        ");
+        assert_eq!(typed.caret, 19);
+    }
+
+    #[test]
+    fn a_quote_inside_a_word_is_not_closed() {
+        let typed = type_into("don", 3, &['\''], false, 4, true);
+        assert_eq!(typed.text, "don'");
+        assert_eq!(typed.caret, 4);
+    }
 
     #[test]
     fn indent_of_counts_leading_whitespace() {

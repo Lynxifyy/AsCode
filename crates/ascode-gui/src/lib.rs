@@ -4475,8 +4475,15 @@ impl EditorApp {
                     self.dialog = Some(Dialog::Feedback);
                 }
                 let position = if let Some(doc) = self.active_doc() {
-                    let selection = doc.buffer.cursors().primary();
-                    let caret = selection.active;
+                    let cursors = doc.buffer.cursors();
+                    let selection = cursors.primary();
+                    // Typing moves the editor's caret, not the buffer's cursor
+                    // set, which only commands such as multi-select touch.
+                    let caret = if selection.is_empty() && cursors.len() == 1 {
+                        self.cursor
+                    } else {
+                        selection.active
+                    };
                     if selection.is_empty() {
                         format!("Ln {}, Col {}", caret.line + 1, caret.character + 1)
                     } else {
@@ -4965,6 +4972,11 @@ impl EditorApp {
             self.reveal_caret = false;
         }
 
+        // A caret this frame placed by a command or a keystroke handler wins
+        // over the widget's, which still reports the cursor it had when it
+        // drew. Reading it back would undo the move and make the next
+        // keystroke land one character short.
+        let mut applied = None;
         if active {
             if let Some(at) = self.pending_caret.take() {
                 if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
@@ -4976,12 +4988,15 @@ impl EditorApp {
                         )));
                     state.store(ui.ctx(), id);
                 }
+                applied = Some(at);
+                // The widget already drew its own (stale) caret this frame;
+                // paint once more so the caret and the status bar catch up.
+                ui.ctx().request_repaint();
             }
         }
-        let caret_index = output
-            .cursor_range
-            .map(|range| range.primary.index)
-            .unwrap_or(0);
+        let caret_index = applied
+            .or_else(|| output.cursor_range.map(|range| range.primary.index))
+            .unwrap_or(self.caret_char);
         let caret_rect = output
             .galley
             .pos_from_cursor(egui::text::CCursor::new(caret_index))
@@ -5056,11 +5071,13 @@ impl EditorApp {
         // commands run against the right position after focus moved away.
         if active {
             if let Some(range) = output.cursor_range {
-                self.caret_char = range.primary.index;
+                if applied.is_none() {
+                    self.caret_char = range.primary.index;
+                }
                 self.caret_screen = Some(caret_rect);
                 let byte = text
                     .char_indices()
-                    .nth(range.primary.index)
+                    .nth(self.caret_char)
                     .map(|(offset, _)| offset)
                     .unwrap_or(text.len());
                 self.cursor = doc.buffer.position_at(byte);
@@ -5088,7 +5105,7 @@ impl EditorApp {
         }
         let tab_size = self.settings.tab_size() as u32;
         let use_spaces = self.settings.insert_spaces();
-        let mut caret = self.caret_char;
+        let caret = self.caret_char;
 
         if let Some(index) = self.pending_accept.take() {
             self.apply_completion(index);
@@ -5157,87 +5174,13 @@ impl EditorApp {
         let Some(doc) = self.open.get_mut(active) else {
             return;
         };
-        let mut pending = self.pending_caret.take();
-        let mut text = std::mem::take(&mut doc.text);
-        caret = caret.min(text.chars().count());
-        if enter {
-            let chars: Vec<char> = text.chars().collect();
-            let line_start = chars[..caret]
-                .iter()
-                .rposition(|c| *c == '\n')
-                .map(|at| at + 1)
-                .unwrap_or(0);
-            let line: String = chars[line_start..caret].iter().collect();
-            let indent = editing::auto_indent(&line, tab_size, use_spaces);
-            let insert = format!("\n{indent}");
-            let mut new = String::with_capacity(text.len() + insert.len());
-            new.extend(chars[..caret].iter());
-            new.push_str(&insert);
-            new.extend(chars[caret..].iter());
-            text = new;
-            caret += insert.chars().count();
-            pending = Some(caret);
-        }
-        for c in typed {
-            let chars: Vec<char> = text.chars().collect();
-            caret = caret.min(chars.len());
-            let line_start = chars[..caret]
-                .iter()
-                .rposition(|ch| *ch == '\n')
-                .map(|at| at + 1)
-                .unwrap_or(0);
-            let line_prefix: String = chars[line_start..caret].iter().collect();
-            let at_line_start = line_prefix.chars().all(|ch| ch == ' ' || ch == '\t');
-            match c {
-                ')' | ']' | '}' => {
-                    if chars.get(caret) == Some(&c) {
-                        // Type over the closer the editor inserted earlier.
-                        caret += 1;
-                        pending = Some(caret);
-                        continue;
-                    }
-                    if c == '}' && at_line_start && !line_prefix.is_empty() {
-                        let dedented = editing::dedent(&line_prefix, tab_size, use_spaces);
-                        let insert = format!("{dedented}}}");
-                        let mut new = String::with_capacity(text.len() + insert.len());
-                        new.extend(chars[..line_start].iter());
-                        new.push_str(&insert);
-                        new.extend(chars[caret..].iter());
-                        text = new;
-                        caret = line_start + dedented.chars().count() + 1;
-                        pending = Some(caret);
-                        continue;
-                    }
-                    let mut new = String::with_capacity(text.len() + 1);
-                    new.extend(chars[..caret].iter());
-                    new.push(c);
-                    new.extend(chars[caret..].iter());
-                    text = new;
-                    caret += 1;
-                    pending = Some(caret);
-                }
-                _ => {
-                    let closes = editing::closing_for(c)
-                        .filter(|_| editing::should_auto_close(&text, caret, c));
-                    let mut new = String::with_capacity(text.len() + 2);
-                    new.extend(chars[..caret].iter());
-                    new.push(c);
-                    if let Some(close) = closes {
-                        new.push(close);
-                    }
-                    new.extend(chars[caret..].iter());
-                    text = new;
-                    caret += 1;
-                    pending = Some(caret);
-                }
-            }
-        }
-        doc.text = text;
+        let typed = editing::type_into(&doc.text, caret, &typed, enter, tab_size, use_spaces);
+        doc.text = typed.text;
         doc.dirty = true;
         doc.sync_from_editor();
         self.needs_job = true;
-        self.pending_caret = pending;
-        self.caret_char = caret;
+        self.pending_caret = Some(typed.caret);
+        self.caret_char = typed.caret;
     }
 
     fn apply_completion(&mut self, index: usize) {
