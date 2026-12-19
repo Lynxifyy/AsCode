@@ -7,9 +7,9 @@ code-volume table, this file keeps the plan.
 
 | Measure | Value |
 |---|---:|
-| Rust in `crates/` | 33,266 lines |
+| Rust in `crates/` | 36,451 lines |
 | Upstream `src/vs` + `extensions` | ~5.39M lines |
-| Mapped parity (`cargo xtask parity`) | 32,138 vs 4.36M = **0.74%** |
+| Mapped parity (`cargo xtask parity`) | 35,323 vs 4.36M = **0.81%** |
 
 `cargo xtask parity` used to map only `base`/`editor`/`platform`/`workbench`
 crates, missing `ascode-gui`, `ascode-scm` and `ascode-auth` - two thirds of the
@@ -28,6 +28,18 @@ gained a `FileSystem` trait and a `WorkspaceEvent` bus; and `ascode-workspace`
 watches the workspace with `notify`, republishing onto that bus. The workbench
 drains the bus every frame, so the explorer refreshes, clean buffers reload from
 disk, and dirty buffers keep the user's text with a "changed on disk" notice.
+
+**S1 - the terminal (2026-12-19).** Item 8 landed: `ascode-terminal` gained a
+DEC/xterm state-machine parser, a cell grid with the full SGR range (16, 256
+and truecolour, in both `;` and `:` notation), scroll regions, insert/delete
+line and character, tab stops, DEC special graphics, wide characters, the
+alternate screen, and reflow on resize that keeps the cursor in place.
+`ascode-gui` renders it as runs of equal attributes with real background
+colours, a cursor shaped by `DECSCUSR`, scrollback with wheel and
+`PageUp`/`PageDown`, click-to-focus keyboard input (`Ctrl` chords, arrows in
+both `DECCKM` modes, bracketed paste, mouse reports), and terminal tabs with
+new/kill commands. The shell is spawned with `TERM=xterm-256color` and
+`COLORTERM=truecolor` so curses applications stop degrading to dumb output.
 
 ## How difficulty is scored
 
@@ -61,7 +73,7 @@ not build in this order.
 | 5 | DAP debugger + debug UI | 6-9 wk | 1 (for extension-provided adapters), P4 | Adapter lifecycle, breakpoints in a text buffer with moving offsets, variable tree virtualization |
 | 6 | Notebooks (`.ipynb`, kernels, outputs) | 5-7 wk | 4, P4 | A second document type with cell-level undo and scroll virtualization |
 | 7 | Split editor groups / layout engine | 4-6 wk | P1 | egui is immediate mode: panes, drag-to-split and pinned/preview tabs need a persistent layout model |
-| 8 | VT100/xterm terminal emulator + multi-terminal UX | 4-6 wk | P5 | A real grid, SGR/256/truecolor, alt screen, scroll regions, reflow on resize; today `AnsiFilter` deletes escapes |
+| 8 | VT100/xterm terminal emulator + multi-terminal UX | 4-6 wk | P5 | **Delivered in S1**: grid, SGR/256/truecolor, alt screen, scroll regions, reflow on resize, tabs |
 | 9 | Diff/merge editor + git gutter + hunk staging | 4-5 wk | P3, P5 | Aligning two buffers into rows, inline intraline diff, 3-way merge state machine |
 | 10 | LSP depth: incremental `didChange`, workspace symbols, folding/selection ranges, call+type hierarchy, document links, semantic tokens | 3-4 wk | P3, P5 | Correct sync against an out-of-process server while the user types |
 | 11 | Editor depth: folding, sticky scroll, indent guides, bracket colorization + guides, linked editing | 3 wk | P5 | Folding in a single `TextEdit` means owning the row model instead of deferring to egui |
@@ -86,7 +98,7 @@ pays immediately.
 | Sprint | Ships | Notes |
 |---|---|---|
 | S0 (2-3 wk) | P2, P3, P4, P5, 17 | Enablers + file watching: the first user-visible win, and the plumbing everything else needs |
-| S1 (3-4 wk) | 8 | VT100/xterm grid, truecolor, alt screen, reflow, terminal tabs. The single biggest daily-use gap |
+| S1 (3-4 wk) | 8 - **delivered** | VT100/xterm grid, truecolor, alt screen, reflow, terminal tabs. The single biggest daily-use gap |
 | S2 (3-4 wk) | 10, 9 | Incremental sync, then git gutter + diff view + hunk staging on the same change plumbing |
 | S3 (3 wk) | 11, 12 | Folding and snippets; folding ranges arrive with item 10 |
 | S4 (3-4 wk) | 14, 15, 16 | Cheap breadth: search, output/tasks/problems, minimap/CodeLens |

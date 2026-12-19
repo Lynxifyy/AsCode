@@ -16,6 +16,7 @@ mod run;
 mod scm;
 mod settings_view;
 mod splash;
+mod terminal_pane;
 mod testing;
 mod walkthrough;
 mod wizard;
@@ -28,7 +29,6 @@ use ascode_commands::{default_commands, Command, Registry};
 use ascode_config::Settings;
 use ascode_keymap::{ContextMap, KeyChord, Keymap, Resolution, Resolver};
 use ascode_syntax::{Highlighter, Theme, TokenKind, TokenizedLine};
-use ascode_terminal::{AnsiFilter, PtySize, Session};
 use ascode_text::{ops, CursorSet, Position, Range, Selection, TextBuffer};
 use ascode_ui::{layout, Metrics, Rect, Tab, Tabs, WorkbenchVisibility};
 use ascode_workspace::{file_tree, search, DocumentStore, SearchOptions, TreeEntry, TreeOptions};
@@ -797,13 +797,13 @@ pub struct EditorApp {
     panel: bool,
     panel_maximized: bool,
     panel_tab: PanelTab,
-    terminal: Option<Session>,
-    terminal_filter: AnsiFilter,
-    terminal_output: String,
+    /// Terminal tabs, each a pty plus its VT screen.
+    terminals: Vec<terminal_pane::Pane>,
+    active_terminal: usize,
+    /// Buffer of the hidden field that owns the keyboard on Android.
     terminal_input: String,
-    /// Set when the terminal is opened or tapped, so the input takes the
-    /// keyboard without a pixel-accurate tap on a one-line field.
-    terminal_autofocus: bool,
+    /// True when keystrokes belong to the terminal pane.
+    terminal_focus: bool,
     trees: Vec<(PathBuf, TreeEntry)>,
     root: PathBuf,
     /// Files changed outside the editor reach the workbench through this bus.
@@ -849,9 +849,6 @@ pub struct EditorApp {
     /// Whether the bottom panel was open last frame, so opening it can take
     /// the screen from the explorer on a phone.
     panel_was_open: bool,
-    /// Columns and rows last given to the terminal, so it is resized with the
-    /// panel instead of always wrapping at 100 columns.
-    terminal_size: (u16, u16),
     feedback_text: String,
     search_query: String,
     search_results: Vec<ascode_workspace::SearchMatch>,
@@ -878,8 +875,6 @@ pub struct EditorApp {
     split_doc: usize,
     toast: Option<Toast>,
     find: FindState,
-    history: Vec<String>,
-    history_cursor: Option<usize>,
     output: Vec<String>,
     word_wrap: bool,
     pending_recent: Option<PathBuf>,
@@ -1094,11 +1089,10 @@ impl EditorApp {
             panel: false,
             panel_maximized: false,
             panel_tab: PanelTab::Problems,
-            terminal: None,
-            terminal_filter: AnsiFilter::default(),
-            terminal_output: String::new(),
+            terminals: Vec::new(),
+            active_terminal: 0,
             terminal_input: String::new(),
-            terminal_autofocus: false,
+            terminal_focus: false,
             trees: Vec::new(),
             root: root.clone(),
             folders,
@@ -1124,7 +1118,6 @@ impl EditorApp {
             ime_height: 0.0,
             reveal_caret: false,
             panel_was_open: false,
-            terminal_size: (0, 0),
             feedback_text: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
@@ -1151,8 +1144,6 @@ impl EditorApp {
             split_doc: 0,
             toast: None,
             find: FindState::default(),
-            history: Vec::new(),
-            history_cursor: None,
             output: Vec::new(),
             word_wrap: false,
             pending_recent: None,
@@ -1563,11 +1554,24 @@ impl EditorApp {
             "scm.refresh" | "scm.commit" | "scm.stash" => self.menu_action(id),
             "workbench.action.toggleSidebarVisibility" => self.sidebar = !self.sidebar,
             "workbench.action.togglePanel" => self.panel = !self.panel,
+            "workbench.action.terminal.new" => {
+                self.new_terminal();
+            }
+            "workbench.action.terminal.kill" => {
+                let index = self.active_terminal;
+                if index < self.terminals.len() {
+                    let mut pane = self.terminals.remove(index);
+                    pane.kill();
+                    self.active_terminal = self
+                        .active_terminal
+                        .min(self.terminals.len().saturating_sub(1));
+                }
+            }
             "workbench.action.terminal.toggleTerminal" => {
                 self.panel = true;
                 self.panel_tab = PanelTab::Terminal;
                 self.ensure_terminal();
-                self.terminal_autofocus = true;
+                self.terminal_focus = true;
             }
             "workbench.action.closeActiveEditor" => self.close_tab(self.active + 1),
             "workbench.action.closeAllEditors" => {
@@ -1786,50 +1790,28 @@ impl EditorApp {
     }
 
     fn ensure_terminal(&mut self) {
-        if self.terminal.is_none() {
-            let size = PtySize {
-                rows: 24,
-                cols: 100,
-            };
-            match Session::spawn(None, size, Some(&self.root.to_string_lossy())) {
-                Ok(session) => {
-                    self.terminal = Some(session);
-                    self.terminal_output
-                        .push_str("AsCode terminal — type a command and press Enter\n");
-                }
-                Err(error) => self
-                    .terminal_output
-                    .push_str(&format!("terminal failed: {error}\n")),
-            }
+        if self.terminals.is_empty() {
+            let name = "Terminal 1".to_string();
+            self.terminals
+                .push(terminal_pane::Pane::spawn(&self.root, name));
+            self.active_terminal = 0;
         }
+    }
+
+    fn new_terminal(&mut self) {
+        let name = format!("Terminal {}", self.terminals.len() + 1);
+        self.terminals
+            .push(terminal_pane::Pane::spawn(&self.root, name));
+        self.active_terminal = self.terminals.len() - 1;
+        self.panel = true;
+        self.panel_tab = PanelTab::Terminal;
+        self.terminal_focus = true;
     }
 
     fn poll_terminal(&mut self) {
-        if let Some(session) = self.terminal.as_mut() {
-            if let Ok(bytes) = session.read_available() {
-                if !bytes.is_empty() {
-                    let text = self.terminal_filter.push(&bytes);
-                    self.terminal_output.push_str(&text);
-                    if self.terminal_output.len() > 200_000 {
-                        let cut = self.terminal_output.len() - 100_000;
-                        self.terminal_output.drain(..cut);
-                    }
-                }
-            }
+        for pane in &mut self.terminals {
+            pane.poll();
         }
-    }
-
-    /// Walk the terminal's command history with the arrow keys.
-    fn recall_history(&mut self, delta: i32) {
-        if self.history.is_empty() {
-            return;
-        }
-        let next = match self.history_cursor {
-            Some(index) => (index as i32 + delta).clamp(0, self.history.len() as i32 - 1) as usize,
-            None => self.history.len() - 1,
-        };
-        self.history_cursor = Some(next);
-        self.terminal_input = self.history[next].clone();
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -4608,7 +4590,7 @@ impl EditorApp {
                         self.panel_tab = tab;
                         if tab == PanelTab::Terminal {
                             self.ensure_terminal();
-                            self.terminal_autofocus = true;
+                            self.terminal_focus = true;
                         }
                     }
                 }
@@ -4618,6 +4600,7 @@ impl EditorApp {
                         .clicked()
                     {
                         self.panel = false;
+                        self.terminal_focus = false;
                     }
                     let response = chrome::icon_button(
                         ui,
@@ -4775,85 +4758,16 @@ impl EditorApp {
                 }
                 PanelTab::Terminal => {
                     self.poll_terminal();
-                    let char_width = ui
-                        .fonts_mut(|fonts| fonts.glyph_width(&egui::FontId::monospace(12.0), 'M'))
-                        .max(6.0);
-                    let cols =
-                        (((ui.available_width() - 16.0) / char_width).floor() as u16).max(20);
-                    let rows =
-                        (((ui.available_height() - 40.0) / 16.0).floor() as u16).clamp(5, 80);
-                    if (cols, rows) != self.terminal_size {
-                        self.terminal_size = (cols, rows);
-                        if let Some(session) = self.terminal.as_mut() {
-                            let _ = session.resize(PtySize { rows, cols });
-                        }
-                    }
-                    let out = egui::ScrollArea::vertical()
-                        .stick_to_bottom(true)
-                        .max_height((ui.available_height() - 40.0).max(60.0))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&self.terminal_output)
-                                        .monospace()
-                                        .size(12.0),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        });
-                    // On a phone the one-line field is a hard target; tapping
-                    // anywhere in the scrollback focuses it instead.
-                    let hit = ui.interact(
-                        out.inner_rect,
-                        egui::Id::new("terminal-scrollback"),
-                        egui::Sense::click(),
-                    );
-                    if hit.clicked() {
-                        self.terminal_autofocus = true;
-                    }
-                    let mut send = false;
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("$").size(12.0).color(colors.muted));
-                        let response = ui.add_sized(
-                            [ui.available_width() - 4.0, 26.0],
-                            egui::TextEdit::singleline(&mut self.terminal_input)
-                                .hint_text("shell command")
-                                .font(egui::FontId::monospace(12.0))
-                                .desired_width(f32::INFINITY),
-                        );
-                        if self.terminal_autofocus {
-                            response.request_focus();
-                            self.terminal_autofocus = false;
-                        }
-                        if response.has_focus() {
-                            let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                            let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-                            if up {
-                                self.recall_history(-1);
-                            } else if down {
-                                self.recall_history(1);
-                            }
-                        }
-                        // A single-line field gives up focus on Enter, so the
-                        // key has to be caught as the focus is lost.
-                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            send = true;
-                        }
-                    });
-                    if send {
-                        let line = std::mem::take(&mut self.terminal_input);
-                        if !line.trim().is_empty() {
-                            self.history.push(line.clone());
-                            self.history_cursor = None;
-                        }
-                        if let Some(session) = self.terminal.as_mut() {
-                            let _ = session.send_line(&line);
-                        }
-                        self.terminal_autofocus = true;
-                    }
+                    let mut view = terminal_pane::TerminalView {
+                        panes: &mut self.terminals,
+                        active: &mut self.active_terminal,
+                        focus: &mut self.terminal_focus,
+                        input: &mut self.terminal_input,
+                        cwd: &self.root,
+                        colors: &colors,
+                        font_size: 12.0,
+                    };
+                    terminal_pane::show(ui, &mut view);
                 }
             }
         });

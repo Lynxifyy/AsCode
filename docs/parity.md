@@ -28,6 +28,7 @@ from `cargo xtask parity`.
 | Command palette with fuzzy ranking | done | `ascode-commands` |
 | Keybindings, chords, when-clauses | done | `ascode-keymap` |
 | Status bar, panel, terminal panel | done | `ascode-gui` |
+| Terminal: VT100/xterm grid, 16/256/truecolour, alt screen, scroll regions, reflow, scrollback, tabs | done | `ascode-terminal`, `ascode-gui` |
 | Settings (JSONC, layered) | done | `ascode-config` |
 | Settings editor, keyboard shortcuts, colour theme picker | done | `ascode-gui` |
 | Multi-root workspaces (`.code-workspace`, add folder, save) | done | `ascode-workspace`, `ascode-gui` |
@@ -51,7 +52,7 @@ from `cargo xtask parity`.
 | Language server process transport | done (rust-analyzer, pylsp, tsserver, gopls, clangd; command overridable) | `ascode-lsp`, `ascode-gui` |
 | Extension manifests + activation events | done | `ascode-ext` |
 | Extension host process + API bridge | planned | `ascode-ext` |
-| PTY terminal | done | `ascode-terminal` |
+| PTY terminal (forkpty, non-blocking reads, `TIOCSWINSZ` resize, `TERM` setup) | done | `ascode-terminal` |
 | File watchers, user data sync, telemetry | planned | — |
 | Remote workspaces | planned | — |
 
@@ -74,14 +75,14 @@ Measured with `cargo xtask parity` (regenerate the table below with
 |---|---:|---:|---:|
 | `src/vs/base` | 184,020 | 2,973 | 1.62% |
 | `src/vs/editor` | 306,386 | 3,169 | 1.03% |
-| `src/vs/platform` | 1,264,441 | 3,346 | 0.26% |
-| `src/vs/workbench` | 2,606,017 | 22,650 | 0.87% |
-| **total** | **4,360,864** | **32,138** | **0.74%** |
+| `src/vs/platform` | 1,264,441 | 6,018 | 0.48% |
+| `src/vs/workbench` | 2,606,017 | 23,163 | 0.89% |
+| **total** | **4,360,864** | **35,323** | **0.81%** |
 
 Every crate belongs to exactly one area, so no line is counted twice or
 dropped; `ascode-gui` (which carries both editor rendering and the workbench)
 is attributed to `workbench`. Tooling crates (`ascode-cli`, `ascode-testing`,
-1,128 lines) are excluded from the ratio and reported apart, for 33,266 lines
+1,128 lines) are excluded from the ratio and reported apart, for 36,451 lines
 across `crates/` in total. Earlier revisions of this table counted only
 `base`/`editor`/`platform` crates and showed 6,388 lines.
 

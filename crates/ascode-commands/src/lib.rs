@@ -266,6 +266,18 @@ pub fn default_commands() -> Registry {
             Some("Ctrl+`"),
         ),
         (
+            "workbench.action.terminal.new",
+            "New Terminal",
+            "Terminal",
+            Some("Ctrl+Shift+`"),
+        ),
+        (
+            "workbench.action.terminal.kill",
+            "Kill Terminal",
+            "Terminal",
+            None,
+        ),
+        (
             "workbench.action.closeActiveEditor",
             "Close Editor",
             "View",

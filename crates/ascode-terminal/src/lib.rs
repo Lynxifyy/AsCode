@@ -1,4 +1,19 @@
-//! PTY-backed terminal sessions, shared by desktop and Android (both Unix).
+//! PTY-backed terminal sessions and the VT screen that renders them, shared by
+//! desktop and Android (both Unix).
+//!
+//! Three layers: [`Session`] owns the pty, [`parser`] turns bytes into actions,
+//! and [`Grid`] holds the cells those actions produce. [`Terminal`] ties the
+//! last two together and collects the replies an application expects.
+
+mod emulator;
+mod grid;
+mod parser;
+
+pub use emulator::{MarkerFilter, Terminal};
+pub use grid::{
+    char_width, Attrs, Cell, Charset, Color, Cursor, CursorStyle, Grid, Modes, Pen, Row, Run, Width,
+};
+pub use parser::{Action, Csi, Esc, Params, Parser};
 
 use std::ffi::CString;
 use std::io::{Read, Write};
@@ -39,6 +54,17 @@ pub struct Session {
     closed: Arc<AtomicBool>,
 }
 
+/// Set an environment variable in the forked child. Failures are ignored: the
+/// shell still runs with whatever the parent had.
+fn set_env(key: &str, value: &str) {
+    let (Ok(key), Ok(value)) = (CString::new(key), CString::new(value)) else {
+        return;
+    };
+    unsafe {
+        libc::setenv(key.as_ptr(), value.as_ptr(), 1);
+    }
+}
+
 impl Session {
     /// Spawn `shell` (defaults to `$SHELL` or `/bin/sh`) in a new PTY.
     pub fn spawn(
@@ -77,6 +103,18 @@ impl Session {
                 if let Ok(c) = CString::new(dir) {
                     unsafe { libc::chdir(c.as_ptr()) };
                 }
+            }
+            // Programs pick their escape sequences from TERM; a pty without it
+            // makes curses applications fall back to dumb-terminal output.
+            let term = std::env::var("TERM").unwrap_or_default();
+            if term.is_empty() || term == "dumb" {
+                set_env("TERM", "xterm-256color");
+            }
+            if std::env::var("COLORTERM")
+                .map(|value| value.is_empty())
+                .unwrap_or(true)
+            {
+                set_env("COLORTERM", "truecolor");
             }
             let name =
                 CString::new(shell.clone()).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
