@@ -819,6 +819,21 @@ pub struct EditorApp {
     /// True when the window is phone-sized; the explorer then steps aside as
     /// soon as a file opens, because 230px of explorer leaves no room to read.
     narrow: bool,
+    /// Horizontal offset of the tab strip, in points.
+    tab_scroll: f32,
+    /// Tab last scrolled into view, so panning can move away from it.
+    tab_selected: Option<usize>,
+    /// Height of the soft keyboard last frame, so the editor can react when it
+    /// opens over the caret.
+    ime_height: f32,
+    /// Ask the editor to scroll the caret into view on its next frame.
+    reveal_caret: bool,
+    /// Whether the bottom panel was open last frame, so opening it can take
+    /// the screen from the explorer on a phone.
+    panel_was_open: bool,
+    /// Columns and rows last given to the terminal, so it is resized with the
+    /// panel instead of always wrapping at 100 columns.
+    terminal_size: (u16, u16),
     feedback_text: String,
     search_query: String,
     search_results: Vec<ascode_workspace::SearchMatch>,
@@ -1079,6 +1094,12 @@ impl EditorApp {
             dialog: None,
             dialog_focus: false,
             narrow: false,
+            tab_scroll: 0.0,
+            tab_selected: None,
+            ime_height: 0.0,
+            reveal_caret: false,
+            panel_was_open: false,
+            terminal_size: (0, 0),
             feedback_text: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
@@ -3355,75 +3376,79 @@ impl EditorApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    icons::paint(
-                        ui.painter(),
-                        egui::Rect::from_min_size(
-                            ui.cursor().min + egui::Vec2::new(0.0, 4.0),
-                            egui::Vec2::splat(12.0),
-                        ),
-                        icons::Icon::ChevronDown,
-                        colors.muted,
-                        1.0,
-                    );
-                    ui.add_space(14.0);
-                    ui.label(
-                        egui::RichText::new("OPEN EDITORS")
-                            .size(11.0)
-                            .color(colors.muted),
-                    );
-                });
-
-                let mut select = None;
-                let mut close = None;
-                for index in 0..self.open.len() {
-                    let title = self.open[index].title();
-                    let active = index == self.active && !self.show_welcome;
+                // On a phone the tab strip already lists the open editors,
+                // and this list moves the file tree as files are opened.
+                if !self.narrow {
                     ui.horizontal(|ui| {
-                        ui.add_space(26.0);
-                        let response = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(title).size(13.0).color(if active {
-                                    colors.text
-                                } else {
-                                    colors.muted
-                                }),
-                            )
-                            .sense(egui::Sense::click()),
+                        ui.add_space(8.0);
+                        icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_min_size(
+                                ui.cursor().min + egui::Vec2::new(0.0, 4.0),
+                                egui::Vec2::splat(12.0),
+                            ),
+                            icons::Icon::ChevronDown,
+                            colors.muted,
+                            1.0,
                         );
-                        if response.clicked() {
-                            select = Some(index);
-                        }
-                        if response.hovered() {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(6.0);
-                                    if chrome::icon_button(
-                                        ui,
-                                        icons::Icon::Close,
-                                        18.0,
-                                        colors.muted,
-                                        colors.hover,
-                                    )
-                                    .clicked()
-                                    {
-                                        close = Some(index);
-                                    }
-                                },
-                            );
-                        }
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new("OPEN EDITORS")
+                                .size(11.0)
+                                .color(colors.muted),
+                        );
                     });
-                }
-                if let Some(index) = select {
-                    self.active = index;
-                    self.show_welcome = false;
-                    self.tabs.set_active(index);
-                    self.needs_job = true;
-                }
-                if let Some(index) = close {
-                    self.close_tab(index + 1);
+
+                    let mut select = None;
+                    let mut close = None;
+                    for index in 0..self.open.len() {
+                        let title = self.open[index].title();
+                        let active = index == self.active && !self.show_welcome;
+                        ui.horizontal(|ui| {
+                            ui.add_space(26.0);
+                            let response = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(title).size(13.0).color(if active {
+                                        colors.text
+                                    } else {
+                                        colors.muted
+                                    }),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if response.clicked() {
+                                select = Some(index);
+                            }
+                            if response.hovered() {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(6.0);
+                                        if chrome::icon_button(
+                                            ui,
+                                            icons::Icon::Close,
+                                            18.0,
+                                            colors.muted,
+                                            colors.hover,
+                                        )
+                                        .clicked()
+                                        {
+                                            close = Some(index);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    }
+                    if let Some(index) = select {
+                        self.active = index;
+                        self.show_welcome = false;
+                        self.tabs.set_active(index);
+                        self.needs_job = true;
+                    }
+                    if let Some(index) = close {
+                        self.close_tab(index + 1);
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -3839,7 +3864,6 @@ impl EditorApp {
             .frame(egui::Frame::NONE.fill(colors.tab_bar))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                let mut x = rect.left() + 2.0;
                 let mut click: Option<usize> = None;
                 let mut close: Option<usize> = None;
                 let mut tabs: Vec<(usize, String)> = Vec::new();
@@ -3859,7 +3883,65 @@ impl EditorApp {
                     tabs.push((self.open.len() + 1, diff.title.clone()));
                 }
                 let diff_slot = self.diff_tab.as_ref().map(|_| self.open.len() + 1);
-                for (slot, title) in tabs {
+                let font = egui::FontId::proportional(13.0);
+                let widths: Vec<f32> = tabs
+                    .iter()
+                    .map(|(_, title)| {
+                        let galley =
+                            ui.painter()
+                                .layout_no_wrap(title.clone(), font.clone(), colors.text);
+                        (galley.size().x + 54.0).clamp(96.0, 220.0)
+                    })
+                    .collect();
+                // The strip scrolls instead of running under the actions
+                // button: on a phone three tabs already fill the window.
+                let view = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::Pos2::new(rect.right() - 36.0, rect.bottom()),
+                );
+                let total = widths.iter().sum::<f32>() + 4.0;
+                self.tab_scroll = self.tab_scroll.clamp(0.0, (total - view.width()).max(0.0));
+                let selected_slot = if self.show_welcome {
+                    Some(0)
+                } else if self.show_diff {
+                    diff_slot
+                } else {
+                    Some(self.active + 1)
+                };
+                if let Some(selected) = selected_slot {
+                    let changed = self.tab_selected != selected_slot;
+                    self.tab_selected = selected_slot;
+                    if let Some(position) = tabs
+                        .iter()
+                        .position(|(slot, _)| *slot == selected)
+                        .filter(|_| changed)
+                    {
+                        let left = rect.left() + 2.0 + widths[..position].iter().sum::<f32>()
+                            - self.tab_scroll;
+                        let right = left + widths[position];
+                        if left < view.left() {
+                            self.tab_scroll = (self.tab_scroll - (view.left() - left)).max(0.0);
+                        } else if right > view.right() {
+                            self.tab_scroll = (self.tab_scroll + (right - view.right()))
+                                .min((total - view.width()).max(0.0));
+                        }
+                    }
+                }
+                // A finger drag pans the strip; the tabs themselves only
+                // sense clicks, so a swipe that starts on one still pans.
+                let pan = ui.interact(view, egui::Id::new("tab-strip-pan"), egui::Sense::drag());
+                if pan.dragged() {
+                    self.tab_scroll -= pan.drag_delta().x;
+                }
+                if pan.hovered() {
+                    let wheel = ui.input(|i| i.smooth_scroll_delta);
+                    if wheel != egui::Vec2::ZERO {
+                        self.tab_scroll -= wheel.x + wheel.y;
+                    }
+                }
+                let mut x = rect.left() + 2.0 - self.tab_scroll;
+                let painter = ui.painter().with_clip_rect(view);
+                for ((slot, title), width) in tabs.into_iter().zip(widths) {
                     let selected = if slot == 0 {
                         self.show_welcome
                     } else if Some(slot) == diff_slot {
@@ -3867,17 +3949,20 @@ impl EditorApp {
                     } else {
                         !self.show_welcome && !self.show_diff && self.active == slot - 1
                     };
-                    let font = egui::FontId::proportional(13.0);
-                    let galley = ui.painter().layout_no_wrap(title, font, colors.text);
-                    let width = (galley.size().x + 54.0).clamp(96.0, 220.0);
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(title, font.clone(), colors.text);
                     let tab = egui::Rect::from_min_size(
                         egui::Pos2::new(x, rect.top()),
                         egui::Vec2::new(width, TAB_HEIGHT),
                     );
                     x += width;
+                    if !tab.intersects(view) {
+                        continue;
+                    }
                     let response =
                         ui.interact(tab, egui::Id::new(("tab", slot)), egui::Sense::click());
-                    ui.painter().rect_filled(
+                    painter.rect_filled(
                         tab,
                         0.0,
                         if selected {
@@ -3887,19 +3972,19 @@ impl EditorApp {
                         },
                     );
                     if selected {
-                        ui.painter().hline(
+                        painter.hline(
                             tab.x_range(),
                             tab.top() + 0.5,
                             egui::Stroke::new(1.0_f32, colors.accent),
                         );
                     }
-                    ui.painter().vline(
+                    painter.vline(
                         tab.right() - 0.5,
                         tab.y_range(),
                         egui::Stroke::new(1.0_f32, colors.border),
                     );
                     let text_color = if selected { colors.text } else { colors.muted };
-                    ui.painter().galley(
+                    painter.galley(
                         egui::Pos2::new(tab.left() + 14.0, tab.center().y - galley.size().y / 2.0),
                         galley,
                         text_color,
@@ -3916,10 +4001,10 @@ impl EditorApp {
                     let touch = cfg!(target_os = "android");
                     if touch || selected || response.hovered() || close_response.hovered() {
                         if close_response.hovered() {
-                            ui.painter().rect_filled(close_rect, 3.0, colors.hover);
+                            painter.rect_filled(close_rect, 3.0, colors.hover);
                         }
                         icons::paint(
-                            ui.painter(),
+                            &painter,
                             close_rect.shrink(4.0),
                             icons::Icon::Close,
                             text_color,
@@ -4257,21 +4342,17 @@ impl EditorApp {
                     self.dialog = Some(Dialog::Feedback);
                 }
                 let position = if let Some(doc) = self.active_doc() {
-                    let selection = doc.buffer.cursors().items().first().copied();
-                    match selection {
-                        Some(range) if !range.is_empty() => {
-                            let lines = range.end().line as i64 - range.start().line as i64 + 1;
-                            format!(
-                                "Ln {}, Col {} ({lines} selected)",
-                                self.cursor.line + 1,
-                                self.cursor.character + 1
-                            )
-                        }
-                        _ => format!(
-                            "Ln {}, Col {}",
-                            self.cursor.line + 1,
-                            self.cursor.character + 1
-                        ),
+                    let selection = doc.buffer.cursors().primary();
+                    let caret = selection.active;
+                    if selection.is_empty() {
+                        format!("Ln {}, Col {}", caret.line + 1, caret.character + 1)
+                    } else {
+                        let lines = selection.end().line as i64 - selection.start().line as i64 + 1;
+                        format!(
+                            "Ln {}, Col {} ({lines} selected)",
+                            caret.line + 1,
+                            caret.character + 1
+                        )
                     }
                 } else {
                     String::new()
@@ -4328,6 +4409,12 @@ impl EditorApp {
         if !self.panel {
             return;
         }
+        // With the explorer full width there is nothing left to give the
+        // panel; drawing it anyway stores a sliver as its height, which then
+        // sticks when the panel gets a real width.
+        if ctx.available_rect().width() < 1.0 {
+            return;
+        }
         let colors = self.colors;
         let panel =
             egui::TopBottomPanel::bottom("panel").frame(egui::Frame::NONE.fill(colors.panel));
@@ -4336,7 +4423,13 @@ impl EditorApp {
                 .exact_height(ctx.content_rect().height() * 0.7)
                 .resizable(false)
         } else {
-            panel.resizable(true).default_height(200.0)
+            // egui sizes a resizable panel to its content, so the minimum is
+            // what actually gives the panel a stable height.
+            let height = if self.narrow { 220.0 } else { 200.0 };
+            panel
+                .resizable(true)
+                .default_height(height)
+                .min_height(height)
         };
         panel.show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -4465,10 +4558,13 @@ impl EditorApp {
                                             egui::Sense::hover(),
                                         );
                                         ui.painter().circle_filled(dot.center(), 4.0, colour);
-                                        ui.label(
-                                            egui::RichText::new(&problem.message)
-                                                .size(12.0)
-                                                .color(colors.text),
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&problem.message)
+                                                    .size(12.0)
+                                                    .color(colors.text),
+                                            )
+                                            .wrap(),
                                         );
                                         ui.label(
                                             egui::RichText::new(format!(
@@ -4532,9 +4628,22 @@ impl EditorApp {
                 }
                 PanelTab::Terminal => {
                     self.poll_terminal();
+                    let char_width = ui
+                        .fonts_mut(|fonts| fonts.glyph_width(&egui::FontId::monospace(12.0), 'M'))
+                        .max(6.0);
+                    let cols =
+                        (((ui.available_width() - 16.0) / char_width).floor() as u16).max(20);
+                    let rows =
+                        (((ui.available_height() - 40.0) / 16.0).floor() as u16).clamp(5, 80);
+                    if (cols, rows) != self.terminal_size {
+                        self.terminal_size = (cols, rows);
+                        if let Some(session) = self.terminal.as_mut() {
+                            let _ = session.resize(PtySize { rows, cols });
+                        }
+                    }
                     let out = egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
-                        .max_height(130.0)
+                        .max_height((ui.available_height() - 40.0).max(60.0))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(
@@ -4543,6 +4652,7 @@ impl EditorApp {
                                         .monospace()
                                         .size(12.0),
                                 )
+                                .wrap()
                                 .selectable(true),
                             );
                         });
@@ -4579,7 +4689,11 @@ impl EditorApp {
                             } else if down {
                                 self.recall_history(1);
                             }
-                            send = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        }
+                        // A single-line field gives up focus on Enter, so the
+                        // key has to be caught as the focus is lost.
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            send = true;
                         }
                     });
                     if send {
@@ -4741,33 +4855,50 @@ impl EditorApp {
         let mut layouter = move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
             ui.painter().layout_job(job.clone())
         };
+        let reveal = self.reveal_caret && active;
         let output = egui::ScrollArea::both()
             .id_salt(("editor-scroll", index))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(numbers)
-                                .monospace()
-                                .size(font_size)
-                                .color(gutter),
-                        )
-                        .selectable(false),
-                    );
-                    egui::TextEdit::multiline(text)
-                        .id(id)
-                        .font(egui::FontId::monospace(font_size))
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(30)
-                        .min_size(egui::vec2(0.0, height))
-                        .lock_focus(true)
-                        .layouter(&mut layouter)
-                        .show(ui)
-                })
-                .inner
+                let output = ui
+                    .horizontal_top(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(numbers)
+                                    .monospace()
+                                    .size(font_size)
+                                    .color(gutter),
+                            )
+                            .selectable(false),
+                        );
+                        egui::TextEdit::multiline(text)
+                            .id(id)
+                            .font(egui::FontId::monospace(font_size))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(30)
+                            .min_size(egui::vec2(0.0, height))
+                            .lock_focus(true)
+                            .layouter(&mut layouter)
+                            .show(ui)
+                    })
+                    .inner;
+                if reveal {
+                    let index = output
+                        .cursor_range
+                        .map(|range| range.primary.index)
+                        .unwrap_or(0);
+                    let caret = output
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(index))
+                        .translate(output.galley_pos.to_vec2());
+                    ui.scroll_to_rect(caret.expand(24.0), Some(egui::Align::Center));
+                }
+                output
             })
             .inner;
+        if active {
+            self.reveal_caret = false;
+        }
 
         if active {
             if let Some(at) = self.pending_caret.take() {
@@ -6850,21 +6981,32 @@ impl eframe::App for EditorApp {
         let rect = ctx.content_rect();
         self.narrow = rect.width() < 600.0;
         if rect != self.last_rect {
+            if rect.height() < self.last_rect.height() - 1.0 {
+                self.reveal_caret = true;
+            }
             self.last_rect = rect;
             log::info!("content_rect now {rect:?}");
         }
         #[cfg(target_os = "android")]
-        {
+        let ime = {
             android_ime::ensure_immersive();
-            let ime = android_ime::ime_height_px() as f32 / ctx.pixels_per_point();
-            let limit = ctx.content_rect().height() * 0.6;
-            if ime > 0.0 {
-                egui::TopBottomPanel::bottom("soft-keyboard")
-                    .exact_height(ime.min(limit))
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |_| {});
-            }
+            android_ime::ime_height_px() as f32 / ctx.pixels_per_point()
+        };
+        #[cfg(not(target_os = "android"))]
+        let ime: f32 = 0.0;
+        if ime > 0.0 {
+            let limit = rect.height() * 0.6;
+            egui::TopBottomPanel::bottom("soft-keyboard")
+                .exact_height(ime.min(limit))
+                .frame(egui::Frame::NONE)
+                .show(ctx, |_| {});
         }
+        // The keyboard (or a panel) takes the bottom of the window, so a caret
+        // that sat near it is now hidden: ask the editor to bring it back.
+        if ime > self.ime_height + 1.0 {
+            self.reveal_caret = true;
+        }
+        self.ime_height = ime;
         // Android drops the surface while a system dialog is up; a slow
         // heartbeat keeps the window from staying black afterwards.
         if cfg!(target_os = "android") {
@@ -6874,6 +7016,12 @@ impl eframe::App for EditorApp {
         self.handle_shortcuts(ctx);
         self.pump_language_servers(ctx);
         self.editor_keys(ctx);
+        // A phone fits one pane: the explorer is drawn full width, which would
+        // leave the panel zero wide, so opening the panel dismisses it.
+        if self.panel && !self.panel_was_open && self.narrow {
+            self.sidebar = false;
+        }
+        self.panel_was_open = self.panel;
         self.title_bar(ctx);
         self.status_bar(ctx);
         self.activity_bar(ctx);
@@ -6882,6 +7030,7 @@ impl eframe::App for EditorApp {
         self.tab_strip(ctx);
         self.breadcrumbs(ctx);
         self.editor(ctx);
+        self.reveal_caret = false;
         self.palette_window(ctx);
         self.signature_popup(ctx);
         self.hover_card(ctx);
