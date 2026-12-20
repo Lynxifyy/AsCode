@@ -460,6 +460,8 @@ impl Keymap {
             ("ctrl+shift+z", "redo", Some("editorFocus")),
             ("ctrl+y", "redo", Some("editorFocus")),
             ("ctrl+/", "editor.action.commentLine", Some("editorFocus")),
+            ("ctrl+backspace", "deleteWordLeft", Some("editorFocus")),
+            ("ctrl+delete", "deleteWordRight", Some("editorFocus")),
             (
                 "alt+up",
                 "editor.action.moveLinesUpAction",
@@ -693,6 +695,19 @@ mod tests {
         let undo = KeyChord::parse("ctrl+z").unwrap();
         assert_eq!(map.lookup(&undo, &ctx).unwrap().command, "undo");
         assert!(map.lookup(&undo, &ContextMap::new()).is_none());
+    }
+
+    #[test]
+    fn default_map_binds_word_delete() {
+        let map = Keymap::with_defaults();
+        let ctx = ContextMap::from_pairs(&[("editorFocus", "true")]);
+        for (chord, command) in [
+            ("ctrl+backspace", "deleteWordLeft"),
+            ("ctrl+delete", "deleteWordRight"),
+        ] {
+            let chord = KeyChord::parse(chord).unwrap();
+            assert_eq!(map.lookup(&chord, &ctx).unwrap().command, command);
+        }
     }
 
     #[test]

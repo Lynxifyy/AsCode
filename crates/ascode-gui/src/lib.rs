@@ -1881,6 +1881,13 @@ impl EditorApp {
         }
         let events = ctx.input(|i| i.events.clone());
         let modifiers = ctx.input(|i| i.modifiers);
+        // `when` clauses only mean something if the context says where the
+        // keys went: the editor chords must not fire from the palette, the
+        // find box or the terminal.
+        let editor_focus = ctx.memory(|memory| memory.has_focus(editor_widget_id(self.active)))
+            && self.palette.is_none()
+            && !self.find.open
+            && !self.terminal_focus;
         for event in events {
             let egui::Event::Key {
                 key,
@@ -1908,7 +1915,10 @@ impl EditorApp {
             let Ok(chord) = KeyChord::parse(&name) else {
                 continue;
             };
-            let mut context = ContextMap::from_pairs(&[("editorFocus", "true")]);
+            let mut context = ContextMap::from_pairs(&[(
+                "editorFocus",
+                if editor_focus { "true" } else { "false" },
+            )]);
             context.set(
                 "inQuickOpen",
                 if self.palette.is_some() {
@@ -1925,17 +1935,26 @@ impl EditorApp {
         }
         // egui's text widget keeps an undo history of its own, which knows
         // nothing about edits made at several cursors. The buffer's history is
-        // the real one, so the widget never sees these chords.
+        // the real one, so the widget never sees these chords. The word-delete
+        // chords are dropped for the same reason: the keymap already ran them
+        // at every cursor.
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 !matches!(
                     event,
                     egui::Event::Key {
-                        key: egui::Key::Z | egui::Key::Y,
+                        key,
                         pressed: true,
                         modifiers,
                         ..
-                    } if modifiers.ctrl || modifiers.command
+                    } if (modifiers.ctrl || modifiers.command)
+                        && matches!(
+                            key,
+                            egui::Key::Z
+                                | egui::Key::Y
+                                | egui::Key::Backspace
+                                | egui::Key::Delete
+                        )
                 )
             })
         });
@@ -7987,6 +8006,22 @@ fn key_name(key: egui::Key) -> String {
         egui::Key::End => "end".into(),
         egui::Key::PageUp => "pageup".into(),
         egui::Key::PageDown => "pagedown".into(),
+        egui::Key::Space => "space".into(),
+        // Keymap chords spell punctuation as the character itself (`ctrl+/`),
+        // while the `Debug` name is the word (`Slash`), so the two have to be
+        // lined up by hand or those bindings never fire.
+        egui::Key::Slash => "/".into(),
+        egui::Key::Backslash => "\\".into(),
+        egui::Key::Backtick => "`".into(),
+        egui::Key::Period => ".".into(),
+        egui::Key::Comma => ",".into(),
+        egui::Key::Semicolon => ";".into(),
+        egui::Key::Minus => "-".into(),
+        egui::Key::Equals => "=".into(),
+        egui::Key::Plus => "+".into(),
+        egui::Key::Quote => "'".into(),
+        egui::Key::OpenBracket => "[".into(),
+        egui::Key::CloseBracket => "]".into(),
         other => format!("{other:?}").to_lowercase(),
     }
 }
@@ -8118,6 +8153,25 @@ mod tests {
         assert!(year >= 2024, "{stamp}");
         assert_eq!(date.matches('-').count(), 2);
         assert_eq!(time.matches(':').count(), 1);
+    }
+
+    #[test]
+    fn punctuation_chords_reach_the_keymap() {
+        let map = Keymap::with_defaults();
+        let ctx = ContextMap::from_pairs(&[("editorFocus", "true")]);
+        for (key, spelling) in [
+            (egui::Key::Slash, "ctrl+/"),
+            (egui::Key::Backslash, "ctrl+\\"),
+            (egui::Key::Backtick, "ctrl+`"),
+        ] {
+            let typed = KeyChord::parse(&format!("ctrl+{}", key_name(key))).expect("chord");
+            assert_eq!(
+                typed,
+                KeyChord::parse(spelling).expect("default"),
+                "{spelling}"
+            );
+            assert!(map.lookup(&typed, &ctx).is_some(), "{spelling}");
+        }
     }
 
     #[test]
