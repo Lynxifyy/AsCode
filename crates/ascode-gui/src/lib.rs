@@ -5240,9 +5240,19 @@ impl EditorApp {
         let mut enter = false;
         let mut indent = 0;
         let mut typed: Vec<char> = Vec::new();
+        // `None` leaves the key to the widget; with several cursors it would
+        // only delete at its own caret, so the app takes it over.
+        let mut delete: Option<bool> = None;
         ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
                 enter = true;
+            }
+            if multi {
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace) {
+                    delete = Some(false);
+                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete) {
+                    delete = Some(true);
+                }
             }
             // egui's text edit inserts a literal tab; editors insert the
             // configured indent instead, and Shift+Tab takes one back. The
@@ -5272,7 +5282,12 @@ impl EditorApp {
                 _ => true,
             });
         });
-        if !enter && typed.is_empty() && indent == 0 {
+        if !enter && typed.is_empty() && indent == 0 && delete.is_none() {
+            return;
+        }
+
+        if let Some(forward) = delete {
+            self.delete_at_cursors(active, forward);
             return;
         }
 
@@ -5343,6 +5358,62 @@ impl EditorApp {
         self.caret_char = typed.caret;
     }
 
+    /// Backspace and Delete with several cursors: every cursor removes a
+    /// character in one undo step, instead of only the caret the widget owns.
+    fn delete_at_cursors(&mut self, active: usize, forward: bool) {
+        let Some(doc) = self.open.get_mut(active) else {
+            return;
+        };
+        let cursors: Vec<(usize, usize)> = doc
+            .buffer
+            .cursors()
+            .items()
+            .iter()
+            .map(|selection| {
+                (
+                    caret_of(
+                        &doc.text,
+                        selection.start().line,
+                        selection.start().character,
+                    ),
+                    caret_of(&doc.text, selection.end().line, selection.end().character),
+                )
+            })
+            .collect();
+        let (edits, carets) = editing::delete_at_cursors(&doc.text, &cursors, forward);
+        if edits.is_empty() {
+            return;
+        }
+        let text_edits: Vec<ascode_text::TextEdit> = edits
+            .iter()
+            .map(|edit| {
+                ascode_text::TextEdit::replace(
+                    Range::new(
+                        doc.buffer.position_at(byte_of(&doc.text, edit.start)),
+                        doc.buffer.position_at(byte_of(&doc.text, edit.end)),
+                    ),
+                    &edit.text,
+                )
+            })
+            .collect();
+        let positions: Vec<Position> = carets
+            .iter()
+            .map(|caret| doc.buffer.position_at(byte_of(&doc.text, *caret)))
+            .collect();
+        if doc.buffer.type_edits(text_edits).is_ok() {
+            let primary = doc
+                .buffer
+                .cursors()
+                .primary_index()
+                .min(positions.len().saturating_sub(1));
+            doc.buffer.set_cursors(CursorSet::new(
+                positions.into_iter().map(Selection::cursor).collect(),
+                primary,
+            ));
+            self.after_buffer_edit(active);
+        }
+    }
+
     /// Ctrl+Alt+Up/Down: one more cursor on the line above or below.
     fn add_cursor(&mut self, delta: i32) {
         let Some(doc) = self.open.get_mut(self.active) else {
@@ -5361,12 +5432,20 @@ impl EditorApp {
 
     /// Ctrl+A: one cursor covering the whole document.
     fn select_all(&mut self) {
-        if let Some(doc) = self.open.get_mut(self.active) {
-            let end = doc.buffer.position_at(doc.text.len());
-            doc.buffer
-                .set_cursors(CursorSet::single(Selection::new(Position::ZERO, end)));
-            self.needs_job = true;
-        }
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let end = doc.buffer.position_at(doc.text.len());
+        doc.buffer
+            .set_cursors(CursorSet::single(Selection::new(Position::ZERO, end)));
+        let active = caret_of(&doc.text, end.line, end.character);
+        self.caret_char = active;
+        self.cursor = end;
+        // The widget owns the painted selection, so it has to be told; leaving
+        // it behind would show nothing selected and put the next keystroke
+        // back at the old caret.
+        self.pending_selection = Some((0, active));
+        self.needs_job = true;
     }
 
     /// Char ranges of every cursor, in document order.

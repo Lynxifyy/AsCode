@@ -278,6 +278,55 @@ pub fn type_at_cursors(
     (edits, carets)
 }
 
+/// Delete at every cursor at once, the way Backspace and Delete behave once
+/// more than one cursor is placed.
+///
+/// A cursor with a selection removes the selection; a bare one removes the
+/// character before it (Backspace) or after it (Delete), and stays put when
+/// there is nothing left to remove. Edits that would overlap — two cursors on
+/// the same character — are dropped, since applying both would delete past the
+/// end of the first.
+pub fn delete_at_cursors(
+    text: &str,
+    cursors: &[(usize, usize)],
+    forward: bool,
+) -> (Vec<TypedEdit>, Vec<usize>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut edits: Vec<TypedEdit> = Vec::with_capacity(cursors.len());
+    let mut carets = Vec::with_capacity(cursors.len());
+    for &(start, end) in cursors {
+        let (start, end) = (start.min(chars.len()), end.min(chars.len()));
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let (from, to) = if start != end {
+            (start, end)
+        } else if forward {
+            (start, (start + 1).min(chars.len()))
+        } else {
+            (start.saturating_sub(1), start)
+        };
+        carets.push(from);
+        if from != to {
+            edits.push(TypedEdit {
+                start: from,
+                end: to,
+                text: String::new(),
+            });
+        }
+    }
+    edits.sort_by_key(|edit| edit.start);
+    let mut end = 0;
+    edits.retain(|edit| {
+        let keep = edit.start >= end;
+        end = end.max(edit.end);
+        keep
+    });
+    (edits, carets)
+}
+
 /// Indent or outdent every line a selection touches, the way VS Code's Tab
 /// and Shift+Tab behave once more than one line is selected.
 ///
@@ -928,6 +977,47 @@ mod tests {
         let (edits, _) = type_at_cursors("ab", &[(0, 0), (2, 2)], &['('], false, 4, true);
         assert_eq!(edits[0].text, "()");
         assert_eq!(edits[1].text, "()");
+    }
+
+    #[test]
+    fn deleting_at_cursors_hits_every_one() {
+        // Backspace removes the character before each caret.
+        let (edits, carets) = delete_at_cursors("ax\nbx", &[(2, 2), (5, 5)], false);
+        assert_eq!(edits.len(), 2);
+        assert_eq!((edits[0].start, edits[0].end), (1, 2));
+        assert_eq!((edits[1].start, edits[1].end), (4, 5));
+        assert!(edits.iter().all(|edit| edit.text.is_empty()));
+        assert_eq!(carets, vec![1, 4]);
+
+        // Delete removes the character after each caret instead.
+        let (edits, carets) = delete_at_cursors("xa\nxb", &[(0, 0), (3, 3)], true);
+        assert_eq!((edits[0].start, edits[0].end), (0, 1));
+        assert_eq!((edits[1].start, edits[1].end), (3, 4));
+        assert_eq!(carets, vec![0, 3]);
+    }
+
+    #[test]
+    fn deleting_at_cursors_prefers_the_selection() {
+        // A selected range is removed whole, whatever the key.
+        let (edits, carets) = delete_at_cursors("hello world", &[(0, 5)], false);
+        assert_eq!((edits[0].start, edits[0].end), (0, 5));
+        assert_eq!(carets, vec![0]);
+
+        // At either end of the buffer there is nothing to remove.
+        let (edits, carets) = delete_at_cursors("ab", &[(0, 0)], false);
+        assert!(edits.is_empty());
+        assert_eq!(carets, vec![0]);
+        let (edits, _) = delete_at_cursors("ab", &[(2, 2)], true);
+        assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn deleting_at_cursors_drops_overlapping_edits() {
+        // Two carets on the same character would delete the same span twice.
+        let (edits, carets) = delete_at_cursors("ab", &[(1, 1), (1, 1)], false);
+        assert_eq!(edits.len(), 1);
+        assert_eq!((edits[0].start, edits[0].end), (0, 1));
+        assert_eq!(carets, vec![0, 0]);
     }
 
     #[test]
