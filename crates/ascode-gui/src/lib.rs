@@ -5358,60 +5358,23 @@ impl EditorApp {
         self.caret_char = typed.caret;
     }
 
-    /// Backspace and Delete with several cursors: every cursor removes a
-    /// character in one undo step, instead of only the caret the widget owns.
+    /// Backspace and Delete with several cursors: every cursor edits, in one
+    /// undo step, instead of only the caret the widget owns.
     fn delete_at_cursors(&mut self, active: usize, forward: bool) {
         let Some(doc) = self.open.get_mut(active) else {
             return;
         };
-        let cursors: Vec<(usize, usize)> = doc
-            .buffer
-            .cursors()
-            .items()
-            .iter()
-            .map(|selection| {
-                (
-                    caret_of(
-                        &doc.text,
-                        selection.start().line,
-                        selection.start().character,
-                    ),
-                    caret_of(&doc.text, selection.end().line, selection.end().character),
-                )
-            })
-            .collect();
-        let (edits, carets) = editing::delete_at_cursors(&doc.text, &cursors, forward);
-        if edits.is_empty() {
+        let cursors = doc.buffer.cursors().clone();
+        let next = if forward {
+            ops::delete_forward_at_cursors(&mut doc.buffer, &cursors)
+        } else {
+            ops::backspace_at_cursors(&mut doc.buffer, &cursors)
+        };
+        if next == cursors {
             return;
         }
-        let text_edits: Vec<ascode_text::TextEdit> = edits
-            .iter()
-            .map(|edit| {
-                ascode_text::TextEdit::replace(
-                    Range::new(
-                        doc.buffer.position_at(byte_of(&doc.text, edit.start)),
-                        doc.buffer.position_at(byte_of(&doc.text, edit.end)),
-                    ),
-                    &edit.text,
-                )
-            })
-            .collect();
-        let positions: Vec<Position> = carets
-            .iter()
-            .map(|caret| doc.buffer.position_at(byte_of(&doc.text, *caret)))
-            .collect();
-        if doc.buffer.type_edits(text_edits).is_ok() {
-            let primary = doc
-                .buffer
-                .cursors()
-                .primary_index()
-                .min(positions.len().saturating_sub(1));
-            doc.buffer.set_cursors(CursorSet::new(
-                positions.into_iter().map(Selection::cursor).collect(),
-                primary,
-            ));
-            self.after_buffer_edit(active);
-        }
+        doc.buffer.set_cursors(next);
+        self.after_buffer_edit(active);
     }
 
     /// Ctrl+Alt+Up/Down: one more cursor on the line above or below.

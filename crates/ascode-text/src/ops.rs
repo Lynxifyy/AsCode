@@ -2,7 +2,7 @@
 //! moves, duplication, comment toggling, indentation and multi-cursor typing.
 
 use crate::buffer::TextBuffer;
-use crate::edit::TextEdit;
+use crate::edit::{AppliedEdit, TextEdit};
 use crate::selection::{CursorSet, Selection};
 use crate::{Position, Range};
 
@@ -267,10 +267,64 @@ pub fn backspace_at_cursors(buf: &mut TextBuffer, cursors: &CursorSet) -> Cursor
     let Ok(applied) = buf.apply_edits(edits) else {
         return cursors.clone();
     };
-    let items = applied
+    let items = carets_after(buf, &applied);
+    CursorSet::new(items, 0)
+}
+
+/// Where each edit leaves its caret in the text as it stands now. The applied
+/// edits carry offsets from before the batch, so every earlier edit shifts the
+/// ones after it.
+fn carets_after(buf: &TextBuffer, applied: &[AppliedEdit]) -> Vec<Selection> {
+    let mut delta: i64 = 0;
+    applied
         .iter()
-        .map(|edit| Selection::cursor(buf.position_at(edit.start)))
-        .collect();
+        .map(|edit| {
+            let at = (edit.start as i64 + delta).max(0) as usize;
+            delta += edit.inserted.len() as i64 - edit.removed.len() as i64;
+            Selection::cursor(buf.position_at(at))
+        })
+        .collect()
+}
+
+/// Delete forward at every cursor: delete the selection, or the character
+/// after it, joining the next line when the caret ends a line.
+pub fn delete_forward_at_cursors(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let mut edits = Vec::with_capacity(cursors.len());
+    for selection in cursors.items() {
+        if !selection.is_empty() {
+            edits.push(TextEdit::delete(Range::new(
+                selection.start(),
+                selection.end(),
+            )));
+            continue;
+        }
+        let line = selection.active.line;
+        let text = buf.line(line);
+        let byte = crate::utf16_col_to_byte(&text, selection.active.character);
+        match text[byte..].chars().next() {
+            Some(next) => {
+                let column = crate::utf16_len(&text[..byte + next.len_utf8()]);
+                edits.push(TextEdit::delete(Range::new(
+                    selection.active,
+                    Position::new(line, column),
+                )));
+            }
+            None if line + 1 < buf.line_count() => {
+                edits.push(TextEdit::delete(Range::new(
+                    Position::new(line, buf.line_len_utf16(line)),
+                    Position::new(line + 1, 0),
+                )));
+            }
+            None => {}
+        }
+    }
+    if edits.is_empty() {
+        return cursors.clone();
+    }
+    let Ok(applied) = buf.apply_edits(edits) else {
+        return cursors.clone();
+    };
+    let items = carets_after(buf, &applied);
     CursorSet::new(items, 0)
 }
 
@@ -421,5 +475,55 @@ mod tests {
         let cursors = CursorSet::single(Selection::new(Position::new(0, 0), Position::new(0, 5)));
         backspace_at_cursors(&mut buf, &cursors);
         assert_eq!(buf.text(), " world");
+    }
+
+    #[test]
+    fn backspace_deletes_at_every_cursor() {
+        let mut buf = TextBuffer::new("ax\nbxy");
+        let cursors = CursorSet::new(
+            vec![
+                Selection::cursor(Position::new(0, 2)),
+                Selection::cursor(Position::new(1, 2)),
+            ],
+            0,
+        );
+        let after = backspace_at_cursors(&mut buf, &cursors);
+        assert_eq!(buf.text(), "a\nby");
+        assert_eq!(after.len(), 2);
+        assert_eq!(after.items()[0].active, Position::new(0, 1));
+        assert_eq!(after.items()[1].active, Position::new(1, 1));
+    }
+
+    #[test]
+    fn forward_delete_removes_the_character_after_each_cursor() {
+        let mut buf = TextBuffer::new("xa\nxb");
+        let cursors = CursorSet::new(
+            vec![
+                Selection::cursor(Position::new(0, 0)),
+                Selection::cursor(Position::new(1, 0)),
+            ],
+            0,
+        );
+        let after = delete_forward_at_cursors(&mut buf, &cursors);
+        assert_eq!(buf.text(), "a\nb");
+        assert_eq!(after.items()[0].active, Position::new(0, 0));
+        assert_eq!(after.items()[1].active, Position::new(1, 0));
+    }
+
+    #[test]
+    fn forward_delete_joins_the_next_line_at_the_end() {
+        let mut buf = TextBuffer::new("ab\ncd");
+        let after = delete_forward_at_cursors(&mut buf, &cursor(0, 2));
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(after.primary().active, Position::new(0, 2));
+    }
+
+    #[test]
+    fn forward_delete_at_the_end_of_the_buffer_does_nothing() {
+        let mut buf = TextBuffer::new("ab");
+        let cursors = cursor(0, 2);
+        let after = delete_forward_at_cursors(&mut buf, &cursors);
+        assert_eq!(buf.text(), "ab");
+        assert_eq!(after, cursors);
     }
 }
