@@ -346,6 +346,12 @@ pub fn default_commands() -> Registry {
         ),
         ("editor.action.showHover", "Show Hover", "Editor", None),
         (
+            "removeSecondaryCursors",
+            "Remove Secondary Cursors",
+            "Selection",
+            Some("Escape"),
+        ),
+        (
             "editor.action.addSelectionToNextFindMatch",
             "Add Selection to Next Find Match",
             "Editor",

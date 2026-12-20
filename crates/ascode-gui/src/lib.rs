@@ -1686,6 +1686,7 @@ impl EditorApp {
             "editor.action.insertCursorBelow" | "selection.cursorDown" => self.add_cursor(1),
             "editor.action.insertCursorAbove" | "selection.cursorUp" => self.add_cursor(-1),
             "selection.all" | "editor.action.selectAll" => self.select_all(),
+            "removeSecondaryCursors" => self.remove_secondary_cursors(),
             "editor.action.clipboardCopyAction" => self.copy_selections(false),
             "editor.action.clipboardCutAction" => self.copy_selections(true),
             "editor.action.clipboardPasteAction" => self.paste_clipboard(),
@@ -2182,6 +2183,11 @@ impl EditorApp {
                     "Select Next Occurrence",
                     "Ctrl+D",
                     "editor.action.addSelectionToNextFindMatch",
+                ),
+                (
+                    "Remove Secondary Cursors",
+                    "Escape",
+                    "removeSecondaryCursors",
                 ),
             ] {
                 if menu_item(ui, label, shortcut) {
@@ -5408,6 +5414,21 @@ impl EditorApp {
         // it behind would show nothing selected and put the next keystroke
         // back at the old caret.
         self.pending_selection = Some((0, active));
+        self.needs_job = true;
+    }
+
+    /// Escape's job with several cursors: keep the primary one, so the caret
+    /// the widget paints is the only caret left.
+    fn remove_secondary_cursors(&mut self) {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let primary = doc.buffer.cursors().primary();
+        doc.buffer.set_cursors(CursorSet::single(primary));
+        self.caret_char = caret_of(&doc.text, primary.active.line, primary.active.character);
+        self.cursor = primary.active;
+        let anchor = caret_of(&doc.text, primary.anchor.line, primary.anchor.character);
+        self.pending_selection = Some((anchor, self.caret_char));
         self.needs_job = true;
     }
 
