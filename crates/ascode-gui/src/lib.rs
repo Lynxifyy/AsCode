@@ -5215,6 +5215,23 @@ impl EditorApp {
         let focused = ctx.memory(|memory| memory.has_focus(editor_widget_id(active)));
         if !focused {
             self.completion = None;
+            // egui's text widget gives up focus on Escape, so by the time this
+            // runs the editor may already be unfocused. Take the key here, hand
+            // focus back and collapse, unless another surface wanted it.
+            let multi = self
+                .open
+                .get(active)
+                .map(|doc| doc.buffer.cursors().len() > 1)
+                .unwrap_or(false);
+            if multi
+                && self.palette.is_none()
+                && !self.find.open
+                && !self.terminal_focus
+                && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                ctx.memory_mut(|memory| memory.request_focus(editor_widget_id(active)));
+                self.remove_secondary_cursors();
+            }
             return;
         }
         let tab_size = self.settings.tab_size() as u32;
