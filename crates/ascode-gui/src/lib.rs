@@ -4961,6 +4961,20 @@ impl EditorApp {
         let needs_job = self.needs_job;
         let active = index == self.active;
         let accent = self.colors.accent;
+        // egui's text widget gives up focus on Escape, so collapsing the extra
+        // cursors has to happen before the widget sees the key.
+        if active
+            && self.completion.is_none()
+            && self
+                .open
+                .get(index)
+                .map(|doc| doc.buffer.cursors().len() > 1)
+                .unwrap_or(false)
+            && ui.memory(|memory| memory.has_focus(editor_widget_id(index)))
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.remove_secondary_cursors();
+        }
         let doc = self.open.get_mut(index)?;
         if needs_job {
             doc.rehighlight();
@@ -5245,12 +5259,6 @@ impl EditorApp {
             .get(active)
             .map(|doc| doc.buffer.cursors().len() > 1)
             .unwrap_or(false);
-        if multi
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.remove_secondary_cursors();
-            return;
-        }
         let mut enter = false;
         let mut indent = 0;
         let mut typed: Vec<char> = Vec::new();
