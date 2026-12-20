@@ -408,6 +408,18 @@ pub fn default_commands() -> Registry {
             Some("Ctrl+A"),
         ),
         (
+            "selection.cursorUp",
+            "Add Cursor Above",
+            "Selection",
+            Some("Ctrl+Alt+Up"),
+        ),
+        (
+            "selection.cursorDown",
+            "Add Cursor Below",
+            "Selection",
+            Some("Ctrl+Alt+Down"),
+        ),
+        (
             "ascode.action.commandPalette",
             "Command Palette",
             "View",
@@ -561,5 +573,23 @@ mod tests {
     fn labels_include_category() {
         let registry = default_commands();
         assert_eq!(registry.get("undo").unwrap().label(), "Edit: Undo");
+    }
+
+    // Phones collapse the menu bar into the command palette, so a command that
+    // only lives in a menu is unreachable there.
+    #[test]
+    fn selection_menu_commands_are_in_the_palette() {
+        let registry = default_commands();
+        for id in ["selection.cursorUp", "selection.cursorDown"] {
+            let command = registry.get(id).expect(id);
+            assert_eq!(command.category.as_deref(), Some("Selection"));
+        }
+        let hits: Vec<&str> = registry
+            .palette("cursor")
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(hits.contains(&"selection.cursorDown"), "{hits:?}");
+        assert!(hits.contains(&"selection.cursorUp"), "{hits:?}");
     }
 }

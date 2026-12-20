@@ -2370,7 +2370,7 @@ impl EditorApp {
                 self.panel = true;
                 self.panel_tab = PanelTab::Output;
             }
-            "selection.all" => {
+            "selection.all" | "editor.action.selectAll" => {
                 if let Some(doc) = self.open.get_mut(self.active) {
                     let end = doc.buffer.position_at(doc.text.len());
                     doc.buffer
