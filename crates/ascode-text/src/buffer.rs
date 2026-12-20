@@ -423,8 +423,7 @@ impl TextBuffer {
             if edit.removed.is_empty() || edit.removed.contains('\n') {
                 return false;
             }
-            if !prev.inserted.is_empty() || prev.removed.is_empty() || prev.removed.contains('\n')
-            {
+            if !prev.inserted.is_empty() || prev.removed.is_empty() || prev.removed.contains('\n') {
                 return false;
             }
             if edit.start + edit.removed.len() == prev.start {

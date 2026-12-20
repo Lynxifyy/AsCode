@@ -660,11 +660,7 @@ fn run_server(
                     let _ = client.did_open(&uri, &id, &text);
                     let _ = client.pull_diagnostics(&uri);
                 }
-                Ok(Command::Change {
-                    uri,
-                    changes,
-                    text,
-                }) => {
+                Ok(Command::Change { uri, changes, text }) => {
                     let _ = client.did_change(&uri, &changes, &text);
                     let _ = client.pull_diagnostics(&uri);
                     recheck = Some((Instant::now() + Duration::from_millis(700), uri));

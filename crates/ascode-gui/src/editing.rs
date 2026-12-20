@@ -235,7 +235,11 @@ pub fn type_at_cursors(
     let mut carets = Vec::with_capacity(cursors.len());
     for &(start, end) in cursors {
         let (start, end) = (start.min(chars.len()), end.min(chars.len()));
-        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         if enter {
             let line_start = chars[..start]
                 .iter()
@@ -290,7 +294,11 @@ pub fn indent_selection(
 ) -> (Vec<TypedEdit>, (usize, usize)) {
     let chars: Vec<char> = text.chars().collect();
     let (start, end) = (start.min(chars.len()), end.min(chars.len()));
-    let (start, end) = if start <= end { (start, end) } else { (end, start) };
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
     let mut edits = Vec::new();
     let mut shift_start = 0isize;
     let mut shift_end = 0isize;
@@ -820,7 +828,13 @@ mod tests {
         assert_eq!(typed.caret, 4);
     }
 
-    fn indented(text: &str, start: usize, end: usize, delta: i32, spaces: bool) -> (String, (usize, usize)) {
+    fn indented(
+        text: &str,
+        start: usize,
+        end: usize,
+        delta: i32,
+        spaces: bool,
+    ) -> (String, (usize, usize)) {
         let (edits, after) = indent_selection(text, start, end, delta, 4, spaces);
         let mut out: Vec<char> = text.chars().collect();
         for edit in edits.iter().rev() {
@@ -890,15 +904,13 @@ mod tests {
 
     #[test]
     fn typing_at_cursors_inserts_at_every_one() {
-        let (edits, carets) =
-            type_at_cursors("aa\nbb", &[(0, 0), (4, 4)], &['x'], false, 4, true);
+        let (edits, carets) = type_at_cursors("aa\nbb", &[(0, 0), (4, 4)], &['x'], false, 4, true);
         assert_eq!(edits.len(), 2);
         assert_eq!(edits[0].start, 0);
         assert_eq!(edits[1].start, 4);
         assert_eq!(carets, vec![1, 5]);
 
-        let (edits, carets) =
-            type_at_cursors("aa\nbb", &[(0, 2), (3, 5)], &['z'], false, 4, true);
+        let (edits, carets) = type_at_cursors("aa\nbb", &[(0, 2), (3, 5)], &['z'], false, 4, true);
         assert_eq!(edits[0].text, "z");
         assert_eq!((edits[0].start, edits[0].end), (0, 2));
         assert_eq!((edits[1].start, edits[1].end), (3, 5));

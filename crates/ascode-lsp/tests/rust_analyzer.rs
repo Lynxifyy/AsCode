@@ -120,7 +120,8 @@ fn rust_analyzer_accepts_incremental_changes() {
     let init_id = client.initialize(&root_uri, "AsCode probe").unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
-        if let Some(Event::Response { id, .. }) = client.next_event_timeout(Duration::from_millis(500))
+        if let Some(Event::Response { id, .. }) =
+            client.next_event_timeout(Duration::from_millis(500))
         {
             if id == init_id {
                 break;
@@ -141,7 +142,9 @@ fn rust_analyzer_accepts_incremental_changes() {
     let opened = poll_until(&mut client, &uri, |messages| !messages.is_empty());
     println!("after open: {opened:#?}");
     assert!(
-        opened.iter().any(|message| message.contains("mismatched types")),
+        opened
+            .iter()
+            .any(|message| message.contains("mismatched types")),
         "rust-analyzer reported nothing on open"
     );
 
@@ -164,7 +167,11 @@ fn rust_analyzer_accepts_incremental_changes() {
         )
         .unwrap();
     let fixed = poll_until(&mut client, &uri, |messages| messages.is_empty());
-    assert_eq!(fixed, Vec::<String>::new(), "the fixed document should be clean");
+    assert_eq!(
+        fixed,
+        Vec::<String>::new(),
+        "the fixed document should be clean"
+    );
 
     // Add a fresh error on its own line.
     client
@@ -185,7 +192,9 @@ fn rust_analyzer_accepts_incremental_changes() {
         )
         .unwrap();
     let changed = poll_until(&mut client, &uri, |messages| {
-        messages.iter().any(|message| message.contains("expected u8"))
+        messages
+            .iter()
+            .any(|message| message.contains("expected u8"))
     });
     println!("after change: {changed:#?}");
     assert_eq!(

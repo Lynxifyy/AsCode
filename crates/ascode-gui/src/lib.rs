@@ -5039,12 +5039,12 @@ impl EditorApp {
             if let Some((anchor, at)) = pending {
                 if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
                 {
-                    state.cursor.set_char_range(Some(
-                        egui::text::CCursorRange::two(
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
                             egui::text::CCursor::new(anchor),
                             egui::text::CCursor::new(at),
-                        ),
-                    ));
+                        )));
                     state.store(ui.ctx(), id);
                 }
                 applied = Some(at);
@@ -5262,8 +5262,7 @@ impl EditorApp {
             input.events.retain(|event| match event {
                 egui::Event::Text(text) if text.chars().count() == 1 => {
                     let c = text.chars().next().unwrap_or(' ');
-                    if multi || matches!(c, '(' | '[' | '{' | ')' | ']' | '}' | '"' | '\'' | '`')
-                    {
+                    if multi || matches!(c, '(' | '[' | '{' | ')' | ']' | '}' | '"' | '\'' | '`') {
                         typed.push(c);
                         false
                     } else {
@@ -5292,7 +5291,11 @@ impl EditorApp {
                 .iter()
                 .map(|selection| {
                     (
-                        caret_of(&doc.text, selection.start().line, selection.start().character),
+                        caret_of(
+                            &doc.text,
+                            selection.start().line,
+                            selection.start().character,
+                        ),
                         caret_of(&doc.text, selection.end().line, selection.end().character),
                     )
                 })
@@ -5323,10 +5326,7 @@ impl EditorApp {
                         .primary_index()
                         .min(positions.len().saturating_sub(1));
                     doc.buffer.set_cursors(CursorSet::new(
-                        positions
-                            .into_iter()
-                            .map(Selection::cursor)
-                            .collect(),
+                        positions.into_iter().map(Selection::cursor).collect(),
                         primary,
                     ));
                     self.after_buffer_edit(active);
@@ -5373,7 +5373,11 @@ impl EditorApp {
             .iter()
             .map(|selection| {
                 (
-                    caret_of(&doc.text, selection.start().line, selection.start().character),
+                    caret_of(
+                        &doc.text,
+                        selection.start().line,
+                        selection.start().character,
+                    ),
                     caret_of(&doc.text, selection.end().line, selection.end().character),
                 )
             })
@@ -5422,8 +5426,7 @@ impl EditorApp {
             .cursors()
             .primary_index()
             .min(selections.len().saturating_sub(1));
-        doc.buffer
-            .set_cursors(CursorSet::new(selections, primary));
+        doc.buffer.set_cursors(CursorSet::new(selections, primary));
         self.after_buffer_edit(active);
     }
 

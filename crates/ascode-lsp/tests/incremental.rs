@@ -116,7 +116,8 @@ fn a_real_server_rebuilds_the_document_from_incremental_changes() {
     let init_id = client.initialize("file:///work", "AsCode test").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
-        if let Some(Event::Response { id, .. }) = client.next_event_timeout(Duration::from_millis(200))
+        if let Some(Event::Response { id, .. }) =
+            client.next_event_timeout(Duration::from_millis(200))
         {
             if id == init_id {
                 break;
@@ -129,7 +130,10 @@ fn a_real_server_rebuilds_the_document_from_incremental_changes() {
     client
         .did_open("file:///work/a.rs", "rust", "fn main() {}\n")
         .unwrap();
-    assert_eq!(next_diagnostic(&mut client).as_deref(), Some("fn main() {}\n"));
+    assert_eq!(
+        next_diagnostic(&mut client).as_deref(),
+        Some("fn main() {}\n")
+    );
 
     // Two edits, expressed against successive versions of the document.
     client

@@ -845,7 +845,8 @@ impl<T: Transport> Client<T> {
             let diagnostics = self.diagnostics.get(&uri).cloned().unwrap_or_default();
             return Event::Diagnostics { uri, diagnostics };
         }
-        self.diagnostics.insert(uri.clone(), report.diagnostics.clone());
+        self.diagnostics
+            .insert(uri.clone(), report.diagnostics.clone());
         Event::Diagnostics {
             uri,
             diagnostics: report.diagnostics,
@@ -1070,13 +1071,25 @@ mod tests {
                 "file:///a.rs",
                 &[
                     TextChange::new(
-                        Position { line: 0, character: 3 },
-                        Position { line: 0, character: 7 },
+                        Position {
+                            line: 0,
+                            character: 3,
+                        },
+                        Position {
+                            line: 0,
+                            character: 7,
+                        },
                         "other",
                     ),
                     TextChange::new(
-                        Position { line: 0, character: 14 },
-                        Position { line: 0, character: 14 },
+                        Position {
+                            line: 0,
+                            character: 14,
+                        },
+                        Position {
+                            line: 0,
+                            character: 14,
+                        },
                         "\n",
                     ),
                 ],
@@ -1103,8 +1116,14 @@ mod tests {
             .did_change(
                 "file:///a.rs",
                 &[TextChange::new(
-                    Position { line: 0, character: 0 },
-                    Position { line: 0, character: 1 },
+                    Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    Position {
+                        line: 0,
+                        character: 1,
+                    },
                     "x",
                 )],
                 "the whole text",
@@ -1123,8 +1142,14 @@ mod tests {
             .did_change(
                 "file:///a.rs",
                 &[TextChange::new(
-                    Position { line: 0, character: 0 },
-                    Position { line: 0, character: 1 },
+                    Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    Position {
+                        line: 0,
+                        character: 1,
+                    },
                     "x",
                 )],
                 "text",
@@ -1175,10 +1200,7 @@ mod tests {
         // The next pull is incremental and reports "unchanged" for an
         // unchanged document; the list must survive it.
         let id = client.pull_diagnostics("file:///a.rs").unwrap().unwrap();
-        assert_eq!(
-            client.transport.sent[2]["params"]["previousResultId"],
-            "r1"
-        );
+        assert_eq!(client.transport.sent[2]["params"]["previousResultId"], "r1");
         let event = client.handle(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1201,7 +1223,10 @@ mod tests {
         assert_eq!(sent[1]["method"], "textDocument/didOpen");
         assert_eq!(sent[2]["method"], "textDocument/didChange");
         assert_eq!(sent[2]["params"]["textDocument"]["version"], 2);
-        assert_eq!(sent[2]["params"]["contentChanges"][0]["text"], "fn main() { }");
+        assert_eq!(
+            sent[2]["params"]["contentChanges"][0]["text"],
+            "fn main() { }"
+        );
     }
 
     #[test]
@@ -1209,7 +1234,11 @@ mod tests {
         let mut client = initialized_with(json!({ "textDocumentSync": 1 }));
         assert!(!client.supports_pull_diagnostics());
         assert_eq!(client.pull_diagnostics("file:///a.rs").unwrap(), None);
-        assert_eq!(client.transport.sent.len(), 1, "only the initialize went out");
+        assert_eq!(
+            client.transport.sent.len(),
+            1,
+            "only the initialize went out"
+        );
     }
 
     #[test]
