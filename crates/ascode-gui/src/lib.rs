@@ -1683,8 +1683,8 @@ impl EditorApp {
             "editor.action.nextMatchFindAction" => self.find_step(1),
             "editor.action.previousMatchFindAction" => self.find_step(-1),
             "editor.action.addSelectionToNextFindMatch" => self.select_next_occurrence(),
-            "editor.action.insertCursorBelow" => self.add_cursor(1),
-            "editor.action.insertCursorAbove" => self.add_cursor(-1),
+            "editor.action.insertCursorBelow" | "selection.cursorDown" => self.add_cursor(1),
+            "editor.action.insertCursorAbove" | "selection.cursorUp" => self.add_cursor(-1),
             other => self.status = format!("Command not wired to the UI yet: {other}"),
         }
         let _ = font_size;
@@ -7871,6 +7871,31 @@ mod tests {
         let rect = editor_rect(window, Metrics::default(), true, false);
         assert!(rect.width > 0.0);
         assert!(rect.height > 0.0);
+    }
+
+    /// A command the palette lists but `run_command` does not match falls
+    /// through to "Command not wired to the UI yet", which is invisible on a
+    /// phone (the status bar hides under the keyboard). Keep the Selection
+    /// commands honest.
+    #[test]
+    fn selection_palette_commands_reach_a_handler() {
+        let source = include_str!("lib.rs");
+        let start = source.find("fn run_command").expect("run_command");
+        let end = source[start..]
+            .find("\n    fn ")
+            .map(|offset| start + offset)
+            .unwrap_or(source.len());
+        let body = &source[start..end];
+        let registry = default_commands();
+        for id in registry.ids() {
+            let command = registry.get(id).expect(id);
+            if command.category.as_deref() == Some("Selection") {
+                assert!(
+                    body.contains(&format!("\"{id}\"")),
+                    "{id} is in the palette but has no arm in run_command"
+                );
+            }
+        }
     }
 
     #[test]
