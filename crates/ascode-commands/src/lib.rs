@@ -346,6 +346,18 @@ pub fn default_commands() -> Registry {
         ),
         ("editor.action.showHover", "Show Hover", "Editor", None),
         (
+            "deleteWordLeft",
+            "Delete Word Left",
+            "Edit",
+            Some("Ctrl+Backspace"),
+        ),
+        (
+            "deleteWordRight",
+            "Delete Word Right",
+            "Edit",
+            Some("Ctrl+Delete"),
+        ),
+        (
             "removeSecondaryCursors",
             "Remove Secondary Cursors",
             "Selection",

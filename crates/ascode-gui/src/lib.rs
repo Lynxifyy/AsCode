@@ -1687,6 +1687,8 @@ impl EditorApp {
             "editor.action.insertCursorAbove" | "selection.cursorUp" => self.add_cursor(-1),
             "selection.all" | "editor.action.selectAll" => self.select_all(),
             "removeSecondaryCursors" => self.remove_secondary_cursors(),
+            "deleteWordLeft" => self.delete_word_at_cursors(false),
+            "deleteWordRight" => self.delete_word_at_cursors(true),
             "editor.action.clipboardCopyAction" => self.copy_selections(false),
             "editor.action.clipboardCutAction" => self.copy_selections(true),
             "editor.action.clipboardPasteAction" => self.paste_clipboard(),
@@ -5243,6 +5245,12 @@ impl EditorApp {
             .get(active)
             .map(|doc| doc.buffer.cursors().len() > 1)
             .unwrap_or(false);
+        if multi
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.remove_secondary_cursors();
+            return;
+        }
         let mut enter = false;
         let mut indent = 0;
         let mut typed: Vec<char> = Vec::new();
@@ -5415,6 +5423,20 @@ impl EditorApp {
         // back at the old caret.
         self.pending_selection = Some((0, active));
         self.needs_job = true;
+    }
+
+    /// Ctrl+Backspace and Ctrl+Delete, at every cursor.
+    fn delete_word_at_cursors(&mut self, forward: bool) {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let cursors = doc.buffer.cursors().clone();
+        let next = ops::delete_word_at_cursors(&mut doc.buffer, &cursors, forward);
+        if next == cursors {
+            return;
+        }
+        doc.buffer.set_cursors(next);
+        self.after_buffer_edit(self.active);
     }
 
     /// Escape's job with several cursors: keep the primary one, so the caret

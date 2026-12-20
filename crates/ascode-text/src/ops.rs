@@ -328,6 +328,100 @@ pub fn delete_forward_at_cursors(buf: &mut TextBuffer, cursors: &CursorSet) -> C
     CursorSet::new(items, 0)
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Where Ctrl+Backspace stops: past the run of whitespace, then past one run
+/// of the same class (word characters or punctuation), as VS Code does.
+fn walk_back(chars: &[char], mut at: usize) -> usize {
+    while at > 0 && chars[at - 1].is_whitespace() {
+        at -= 1;
+    }
+    if at > 0 {
+        let word = is_word_char(chars[at - 1]);
+        while at > 0 && !chars[at - 1].is_whitespace() && is_word_char(chars[at - 1]) == word {
+            at -= 1;
+        }
+    }
+    at
+}
+
+/// The forward mirror of `walk_back`, for Ctrl+Delete.
+fn walk_forward(chars: &[char], mut at: usize) -> usize {
+    while at < chars.len() && chars[at].is_whitespace() {
+        at += 1;
+    }
+    if at < chars.len() {
+        let word = is_word_char(chars[at]);
+        while at < chars.len() && !chars[at].is_whitespace() && is_word_char(chars[at]) == word {
+            at += 1;
+        }
+    }
+    at
+}
+
+/// Delete a word at every cursor: the selection, or one word beside the caret,
+/// joining the next line when there is no word left to take.
+pub fn delete_word_at_cursors(
+    buf: &mut TextBuffer,
+    cursors: &CursorSet,
+    forward: bool,
+) -> CursorSet {
+    let mut edits = Vec::with_capacity(cursors.len());
+    for selection in cursors.items() {
+        if !selection.is_empty() {
+            edits.push(TextEdit::delete(Range::new(
+                selection.start(),
+                selection.end(),
+            )));
+            continue;
+        }
+        let line = selection.active.line;
+        let text = buf.line(line);
+        let chars: Vec<char> = text.chars().collect();
+        let byte = crate::utf16_col_to_byte(&text, selection.active.character);
+        let col = text[..byte].chars().count();
+        if forward {
+            let at = walk_forward(&chars, col);
+            if at > col {
+                let column = crate::utf16_len(&chars[..at].iter().collect::<String>());
+                edits.push(TextEdit::delete(Range::new(
+                    selection.active,
+                    Position::new(line, column),
+                )));
+            } else if line + 1 < buf.line_count() {
+                edits.push(TextEdit::delete(Range::new(
+                    Position::new(line, buf.line_len_utf16(line)),
+                    Position::new(line + 1, 0),
+                )));
+            }
+        } else {
+            let at = walk_back(&chars, col);
+            if at < col {
+                let column = crate::utf16_len(&chars[..at].iter().collect::<String>());
+                edits.push(TextEdit::delete(Range::new(
+                    Position::new(line, column),
+                    selection.active,
+                )));
+            } else if line > 0 {
+                edits.push(TextEdit::delete(Range::new(
+                    Position::new(line - 1, buf.line_len_utf16(line - 1)),
+                    Position::new(line, 0),
+                )));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return cursors.clone();
+    }
+    let Ok(applied) = buf.apply_edits(edits) else {
+        return cursors.clone();
+    };
+    let items = carets_after(buf, &applied);
+    CursorSet::new(items, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +610,54 @@ mod tests {
         let after = delete_forward_at_cursors(&mut buf, &cursor(0, 2));
         assert_eq!(buf.text(), "abcd");
         assert_eq!(after.primary().active, Position::new(0, 2));
+    }
+
+    #[test]
+    fn word_delete_takes_the_word_before_each_cursor() {
+        let mut buf = TextBuffer::new("let alpha = 1;\nlet beta = 2;");
+        let cursors = CursorSet::new(
+            vec![
+                Selection::cursor(Position::new(0, 9)),
+                Selection::cursor(Position::new(1, 8)),
+            ],
+            0,
+        );
+        let after = delete_word_at_cursors(&mut buf, &cursors, false);
+        assert_eq!(buf.text(), "let  = 1;\nlet  = 2;");
+        assert_eq!(after.items()[0].active, Position::new(0, 4));
+        assert_eq!(after.items()[1].active, Position::new(1, 4));
+    }
+
+    #[test]
+    fn word_delete_skips_whitespace_then_a_word() {
+        let mut buf = TextBuffer::new("alpha   beta");
+        let after = delete_word_at_cursors(&mut buf, &cursor(0, 12), false);
+        assert_eq!(buf.text(), "alpha   ");
+        assert_eq!(after.primary().active, Position::new(0, 8));
+    }
+
+    #[test]
+    fn word_delete_joins_the_previous_line_at_the_margin() {
+        let mut buf = TextBuffer::new("ab\ncd");
+        let after = delete_word_at_cursors(&mut buf, &cursor(1, 0), false);
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(after.primary().active, Position::new(0, 2));
+    }
+
+    #[test]
+    fn forward_word_delete_takes_the_word_after_each_cursor() {
+        let mut buf = TextBuffer::new("one two\nthree four");
+        let cursors = CursorSet::new(
+            vec![
+                Selection::cursor(Position::new(0, 0)),
+                Selection::cursor(Position::new(1, 0)),
+            ],
+            0,
+        );
+        let after = delete_word_at_cursors(&mut buf, &cursors, true);
+        assert_eq!(buf.text(), " two\n four");
+        assert_eq!(after.items()[0].active, Position::new(0, 0));
+        assert_eq!(after.items()[1].active, Position::new(1, 0));
     }
 
     #[test]
