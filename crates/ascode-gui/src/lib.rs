@@ -5049,6 +5049,16 @@ impl EditorApp {
         // keystroke land one character short.
         let edited = output.response.changed();
         let was_caret = self.caret_char;
+        // egui only places the caret on a press it saw itself, and a phone tap
+        // focuses the widget without one, so take the position from the click.
+        if active && output.response.clicked() {
+            if let Some(pos) = output.response.interact_pointer_pos() {
+                let at = output.galley.cursor_from_pos(pos - output.galley_pos).index;
+                if Some(at) != output.cursor_range.map(|range| range.primary.index) {
+                    self.pending_caret = Some(at.min(text.chars().count()));
+                }
+            }
+        }
         let mut applied = None;
         if active {
             let pending = match self.pending_selection.take() {
