@@ -1685,6 +1685,13 @@ impl EditorApp {
             "editor.action.addSelectionToNextFindMatch" => self.select_next_occurrence(),
             "editor.action.insertCursorBelow" | "selection.cursorDown" => self.add_cursor(1),
             "editor.action.insertCursorAbove" | "selection.cursorUp" => self.add_cursor(-1),
+            "selection.all" | "editor.action.selectAll" => self.select_all(),
+            "editor.action.clipboardCopyAction" => self.copy_selections(false),
+            "editor.action.clipboardCutAction" => self.copy_selections(true),
+            "editor.action.clipboardPasteAction" => self.paste_clipboard(),
+            "workbench.action.reloadWindow" => {
+                self.status = "Reload needs a restart of the app".into()
+            }
             other => self.status = format!("Command not wired to the UI yet: {other}"),
         }
         let _ = font_size;
@@ -2370,14 +2377,7 @@ impl EditorApp {
                 self.panel = true;
                 self.panel_tab = PanelTab::Output;
             }
-            "selection.all" | "editor.action.selectAll" => {
-                if let Some(doc) = self.open.get_mut(self.active) {
-                    let end = doc.buffer.position_at(doc.text.len());
-                    doc.buffer
-                        .set_cursors(CursorSet::single(Selection::new(Position::ZERO, end)));
-                    self.needs_job = true;
-                }
-            }
+            "selection.all" | "editor.action.selectAll" => self.select_all(),
             "selection.cursorUp" => self.add_cursor(-1),
             "selection.cursorDown" => self.add_cursor(1),
             "help.welcome" => {
@@ -5359,6 +5359,128 @@ impl EditorApp {
         self.cursor = primary.active;
     }
 
+    /// Ctrl+A: one cursor covering the whole document.
+    fn select_all(&mut self) {
+        if let Some(doc) = self.open.get_mut(self.active) {
+            let end = doc.buffer.position_at(doc.text.len());
+            doc.buffer
+                .set_cursors(CursorSet::single(Selection::new(Position::ZERO, end)));
+            self.needs_job = true;
+        }
+    }
+
+    /// Char ranges of every cursor, in document order.
+    fn selection_char_ranges(&self) -> Vec<(usize, usize)> {
+        let Some(doc) = self.open.get(self.active) else {
+            return Vec::new();
+        };
+        doc.buffer
+            .cursors()
+            .items()
+            .iter()
+            .map(|selection| {
+                (
+                    caret_of(
+                        &doc.text,
+                        selection.start().line,
+                        selection.start().character,
+                    ),
+                    caret_of(&doc.text, selection.end().line, selection.end().character),
+                )
+            })
+            .collect()
+    }
+
+    /// Replace every cursor's selection with `insert` and leave one caret
+    /// after each replacement. The edits go in from the end so the char
+    /// offsets of the ones still to do stay valid.
+    fn replace_selections(&mut self, ranges: &[(usize, usize)], insert: &str) {
+        let active = self.active;
+        let Some(doc) = self.open.get_mut(active) else {
+            return;
+        };
+        let mut sorted: Vec<(usize, usize)> = ranges
+            .iter()
+            .map(|(start, end)| (*start.min(end), *start.max(end)))
+            .collect();
+        sorted.sort();
+        for (start, end) in sorted.iter().rev().copied() {
+            let range = Range::new(
+                doc.buffer.position_at(byte_of(&doc.text, start)),
+                doc.buffer.position_at(byte_of(&doc.text, end)),
+            );
+            if doc
+                .buffer
+                .type_edits(vec![ascode_text::TextEdit::replace(range, insert)])
+                .is_err()
+            {
+                continue;
+            }
+            doc.text = doc.buffer.text();
+        }
+        let carets = carets_after_replacements(&sorted, insert.chars().count());
+        let positions: Vec<Position> = carets
+            .iter()
+            .map(|caret| doc.buffer.position_at(byte_of(&doc.text, *caret)))
+            .collect();
+        if !positions.is_empty() {
+            let primary = doc
+                .buffer
+                .cursors()
+                .primary_index()
+                .min(positions.len() - 1);
+            doc.buffer.set_cursors(CursorSet::new(
+                positions.into_iter().map(Selection::cursor).collect(),
+                primary,
+            ));
+        }
+        self.after_buffer_edit(active);
+    }
+
+    /// Palette Copy/Cut. A phone has no Ctrl+C, so the palette is the only
+    /// way to get text out of the editor.
+    fn copy_selections(&mut self, cut: bool) {
+        let ranges = self.selection_char_ranges();
+        let Some(doc) = self.open.get(self.active) else {
+            return;
+        };
+        let parts: Vec<String> = ranges
+            .iter()
+            .filter(|(start, end)| end > start)
+            .map(|(start, end)| {
+                doc.text[byte_of(&doc.text, *start)..byte_of(&doc.text, *end)].to_string()
+            })
+            .collect();
+        if parts.is_empty() {
+            self.status = "Nothing selected".into();
+            return;
+        }
+        clipboard::write(&parts.join("\n"));
+        let count = parts.len();
+        self.status = format!(
+            "{} {count} selection{}",
+            if cut { "Cut" } else { "Copied" },
+            if count == 1 { "" } else { "s" }
+        );
+        if cut {
+            self.replace_selections(&ranges, "");
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(text) = clipboard::read().filter(|text| !text.is_empty()) else {
+            self.status = "Clipboard is empty".into();
+            return;
+        };
+        let ranges = self.selection_char_ranges();
+        self.replace_selections(&ranges, &text);
+        let count = ranges.len();
+        self.status = format!(
+            "Pasted into {count} cursor{}",
+            if count == 1 { "" } else { "s" }
+        );
+    }
+
     /// Tab and Shift+Tab: every line a cursor touches moves one level, so a
     /// selection indents as a block instead of only the line under the caret.
     fn indent_cursors(&mut self, delta: i32, tab_size: u32, use_spaces: bool) {
@@ -7652,6 +7774,19 @@ fn line_char_of(text: &str, caret: usize) -> (u32, u32) {
 
 /// Char offset of a zero-based line and character, clamped to the text.
 /// Character offset to the byte offset `TextBuffer::position_at` expects.
+/// Where each caret lands after every range in `sorted` is replaced by
+/// `inserted` characters: the replacement itself, then the net change of the
+/// edits before it.
+fn carets_after_replacements(sorted: &[(usize, usize)], inserted: usize) -> Vec<usize> {
+    let mut shift: i64 = 0;
+    let mut carets = Vec::with_capacity(sorted.len());
+    for (start, end) in sorted.iter().copied() {
+        carets.push((start as i64 + shift + inserted as i64).max(0) as usize);
+        shift += inserted as i64 - (end - start) as i64;
+    }
+    carets
+}
+
 fn byte_of(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
@@ -7873,12 +8008,12 @@ mod tests {
         assert!(rect.height > 0.0);
     }
 
-    /// A command the palette lists but `run_command` does not match falls
-    /// through to "Command not wired to the UI yet", which is invisible on a
-    /// phone (the status bar hides under the keyboard). Keep the Selection
-    /// commands honest.
+    /// The palette runs its picks through `run_command`, and an id with no
+    /// arm there falls through to "Command not wired to the UI yet" — which
+    /// on a phone is invisible, because the status bar sits under the
+    /// keyboard. Every command the palette lists has to have an arm.
     #[test]
-    fn selection_palette_commands_reach_a_handler() {
+    fn every_palette_command_reaches_a_handler() {
         let source = include_str!("lib.rs");
         let start = source.find("fn run_command").expect("run_command");
         let end = source[start..]
@@ -7888,14 +8023,22 @@ mod tests {
         let body = &source[start..end];
         let registry = default_commands();
         for id in registry.ids() {
-            let command = registry.get(id).expect(id);
-            if command.category.as_deref() == Some("Selection") {
-                assert!(
-                    body.contains(&format!("\"{id}\"")),
-                    "{id} is in the palette but has no arm in run_command"
-                );
-            }
+            assert!(
+                body.contains(&format!("\"{id}\"")),
+                "{id} is in the palette but has no arm in run_command"
+            );
         }
+    }
+
+    #[test]
+    fn replacement_carets_follow_the_edits_before_them() {
+        // Deleting "ab" and "e" from "abcdef" leaves "cd f" cut to "cdf":
+        // the first caret stays at 0, the second slides left by two.
+        assert_eq!(carets_after_replacements(&[(0, 2), (4, 5)], 0), vec![0, 2]);
+        // Pasting one char over "a" and "d" keeps the second caret at 4.
+        assert_eq!(carets_after_replacements(&[(0, 1), (3, 4)], 1), vec![1, 4]);
+        // Pasting "XY" over "bc" leaves the caret after the paste.
+        assert_eq!(carets_after_replacements(&[(1, 3)], 2), vec![3]);
     }
 
     #[test]
