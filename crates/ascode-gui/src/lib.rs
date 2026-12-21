@@ -105,6 +105,7 @@ enum BrowserPurpose {
     OpenFile,
     AddFolder,
     OpenFolder,
+    InstallVsix,
 }
 
 impl Browser {
@@ -1514,6 +1515,10 @@ impl EditorApp {
             "workbench.view.search" => self.menu_action("view.search"),
             "workbench.view.scm" | "scm.refreshAll" => self.menu_action("view.sourceControl"),
             "workbench.view.run" => self.menu_action("view.run"),
+            "workbench.extensions.installExtension" => {
+                let root = self.root.clone();
+                self.browser = Some(Browser::with_purpose(root, BrowserPurpose::InstallVsix));
+            }
             "workbench.view.extensions" => self.menu_action("view.extensions"),
             "workbench.view.testing" => self.menu_action("view.testing"),
             "workbench.view.projects" => self.menu_action("view.projects"),
@@ -7065,6 +7070,7 @@ impl EditorApp {
         let mut close = false;
         let mut open_file = None;
         let mut picked_dir = None;
+        let mut vsix = None;
         let colors = self.colors;
         egui::Window::new("Files")
             .collapsible(false)
@@ -7134,6 +7140,9 @@ impl EditorApp {
                             {
                                 if is_dir {
                                     browser.navigate(path);
+                                } else if browser.purpose == BrowserPurpose::InstallVsix {
+                                    vsix = Some(path);
+                                    close = true;
                                 } else {
                                     open_file = Some(path);
                                 }
@@ -7202,6 +7211,9 @@ impl EditorApp {
             self.refresh_tree();
             close = true;
         }
+        if let Some(path) = vsix {
+            self.install_extension(&path);
+        }
         if let Some((dir, purpose)) = picked_dir {
             match purpose {
                 BrowserPurpose::AddFolder => self.add_folder(&dir),
@@ -7210,6 +7222,32 @@ impl EditorApp {
         }
         if !close {
             self.browser = Some(browser);
+        }
+    }
+
+    fn install_extension(&mut self, vsix: &Path) {
+        let dir = ascode_platform::PlatformPaths::resolve().extensions_dir();
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.notify(format!("Cannot create {}: {error}", dir.display()));
+            return;
+        }
+        match ascode_ext::install_vsix(vsix, &dir) {
+            Ok(installed) => {
+                for command in &installed.manifest.contributes.commands {
+                    self.commands.register(
+                        Command::new(command.command.clone(), command.title.clone())
+                            .with_category("Extension"),
+                    );
+                }
+                self.extensions.refresh(&self.settings);
+                self.show_activity(Activity::Extensions);
+                self.notify(format!(
+                    "Installed {} ({})",
+                    installed.manifest.label(),
+                    installed.manifest.id()
+                ));
+            }
+            Err(error) => self.notify(format!("Install failed: {error}")),
         }
     }
 

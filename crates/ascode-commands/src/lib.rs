@@ -234,6 +234,12 @@ pub fn default_commands() -> Registry {
             Some("Ctrl+Shift+X"),
         ),
         (
+            "workbench.extensions.installExtension",
+            "Install Extension from VSIX...",
+            "Extensions",
+            None,
+        ),
+        (
             "scm.refresh",
             "Refresh Source Control",
             "Source Control",

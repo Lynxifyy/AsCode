@@ -26,7 +26,7 @@ android/             Gradle project that packages libascode_android.so
 ## Build
 
 ```bash
-cargo test --workspace        # 212 unit tests
+cargo test --workspace        # 376 unit tests
 cargo test -p ascode-auth -- --ignored   # talks to GitHub (device code, token)
 cargo run -p ascode-gui       # desktop workbench
 cargo run -p ascode-cli -- info README.md
@@ -57,9 +57,9 @@ title bar with the nine menus, the centred command/search box and the window
 controls; activity bar with Explorer, Search, Source control, Run, Extensions,
 Account and Settings; a Run and Debug view that reads `Cargo.toml`,
 `package.json`, `go.mod` and `manage.py` (plus `run.configurations`) and streams
-the process output into the panel; an Extensions view that reports every
-language server, whether its binary is on `PATH`, and lets the command be
-overridden into `lsp.servers`; resizable explorer with `OPEN EDITORS` and the file tree;
+the process output into the panel; an Extensions view that lists installed
+extension packages, reports every language server, whether its binary is on
+`PATH`, and lets the command be overridden into `lsp.servers`; resizable explorer with `OPEN EDITORS` and the file tree;
 editor tabs with the blue active indicator and close buttons; breadcrumbs;
 the editor itself with gutter, current-line highlight, selection and multi-cursor
 carets; a VS Code status bar (remote, branch, problems, cursor position, indent,
@@ -67,6 +67,25 @@ encoding, EOL, language, feedback); and the welcome page with Start, Recent,
 Recommended and Walkthroughs. Dark and light themes follow the VS Code palettes,
 and the launcher icon is generated from the same mark by
 `android/tools/make_icon.py` (legacy densities plus an adaptive icon).
+
+## Extensions
+
+Extension packages install from a `.vsix`, the same file the VS Code
+marketplace serves:
+
+```bash
+ascode ext install ~/Downloads/some-extension-1.0.0.vsix
+ascode ext list
+```
+
+**Install Extension from VSIX...** in the command palette does the same from
+inside the app (Android has no shell). A package unpacks into
+`<data dir>/extensions/<publisher>.<name>-<version>/`, its `package.json` is
+read, its contributed commands appear in the palette, and the Extensions view
+lists it. Running an extension's JavaScript is not supported yet: the commands
+it contributes are visible and say so when run, and the declarative parts of a
+manifest (languages, grammars, themes, snippets, keybindings) are the next
+pieces to consume.
 
 ## Signing in to GitHub
 
