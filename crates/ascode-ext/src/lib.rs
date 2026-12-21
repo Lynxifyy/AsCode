@@ -62,6 +62,32 @@ pub struct Contributes {
     pub commands: Vec<ContributedCommand>,
     #[serde(default)]
     pub languages: Vec<ContributedLanguage>,
+    #[serde(default)]
+    pub keybindings: Vec<ContributedKeybinding>,
+    #[serde(default)]
+    pub snippets: Vec<ContributedPath>,
+    #[serde(default)]
+    pub themes: Vec<ContributedPath>,
+}
+
+/// A key an extension wants bound to one of its commands.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ContributedKeybinding {
+    pub key: String,
+    pub command: String,
+    #[serde(default)]
+    pub when: String,
+}
+
+/// A contribution that only names a file inside the extension.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ContributedPath {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -481,5 +507,40 @@ mod tests {
         let installed = install_vsix(&vsix, &dir).unwrap();
         assert!(!installed.root.join("file.txt").exists());
         assert!(!dir.join("file.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod keybinding_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_carries_keybindings_snippets_and_themes() {
+        let manifest: ExtensionManifest = serde_json::from_str(
+            r#"{
+                "name": "demo", "version": "1.0.0",
+                "contributes": {
+                    "keybindings": [
+                        { "key": "ctrl+alt+d", "command": "demo.do", "when": "editorFocus" },
+                        { "key": "ctrl+alt+e", "command": "demo.other" }
+                    ],
+                    "snippets": [{ "language": "rust", "path": "./snippets/rust.json" }],
+                    "themes": [{ "label": "Demo Dark", "path": "./themes/dark.json" }]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.contributes.keybindings.len(), 2);
+        assert_eq!(manifest.contributes.keybindings[0].key, "ctrl+alt+d");
+        assert_eq!(manifest.contributes.keybindings[0].when, "editorFocus");
+        assert_eq!(manifest.contributes.keybindings[1].when, "");
+        assert_eq!(
+            manifest.contributes.snippets[0].language.as_deref(),
+            Some("rust")
+        );
+        assert_eq!(
+            manifest.contributes.themes[0].label.as_deref(),
+            Some("Demo Dark")
+        );
     }
 }

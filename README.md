@@ -26,7 +26,7 @@ android/             Gradle project that packages libascode_android.so
 ## Build
 
 ```bash
-cargo test --workspace        # 384 unit tests
+cargo test --workspace        # 386 unit tests
 cargo test -p ascode-auth -- --ignored   # talks to GitHub (device code, token)
 cargo run -p ascode-gui       # desktop workbench
 cargo run -p ascode-cli -- info README.md
@@ -100,6 +100,11 @@ ranges work, and `editor.edit(builder)` changes the buffer you are editing —
 `builder.replace`, `insert` and `delete` are applied to the open document and
 mark it dirty, exactly as if you had typed. Nothing is written to disk until
 you save.
+
+Keys an extension declares in `contributes.keybindings` are registered at
+startup, `when` clauses included, so pressing the key runs the extension's
+command. Snippets and themes are read from the manifest and kept for the next
+piece of work; nothing consumes them yet.
 
 ```bash
 ascode ext run demoWordCount.run     # activate everything, call one command

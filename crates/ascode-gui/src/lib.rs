@@ -1085,6 +1085,10 @@ impl EditorApp {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| root.clone());
+        let mut keymap = Keymap::with_defaults();
+        for binding in extension_keybindings(&installed_extensions) {
+            keymap.register(binding);
+        }
         let mut accounts = accounts::State::new(config_dir);
         accounts.configure(&settings);
         let mut splash = splash::Splash::new();
@@ -1109,7 +1113,7 @@ impl EditorApp {
             stale_on_disk: Vec::new(),
             settings,
             theme,
-            keymap: Keymap::with_defaults(),
+            keymap,
             resolver: Resolver::new(),
             commands,
             tabs: Tabs::new(),
@@ -8214,6 +8218,34 @@ fn flatten_symbols(
     }
 }
 
+/// Keys that installed extensions asked for, ready to register.
+fn extension_keybindings(
+    extensions: &[ascode_ext::InstalledExtension],
+) -> Vec<ascode_keymap::Keybinding> {
+    let mut bindings = Vec::new();
+    for extension in extensions {
+        for binding in &extension.manifest.contributes.keybindings {
+            let Ok(mut parsed) = ascode_keymap::Keybinding::parse(&binding.key, &binding.command)
+            else {
+                log::warn!(
+                    "{}: cannot parse keybinding {}",
+                    extension.manifest.id(),
+                    binding.key
+                );
+                continue;
+            };
+            if !binding.when.is_empty() {
+                match parsed.clone().with_when(&binding.when) {
+                    Ok(bound) => parsed = bound,
+                    Err(_) => log::warn!("{}: ignoring when clause", extension.manifest.id()),
+                }
+            }
+            bindings.push(parsed);
+        }
+    }
+    bindings
+}
+
 fn key_name(key: egui::Key) -> String {
     match key {
         egui::Key::ArrowUp => "up".into(),
@@ -8609,5 +8641,66 @@ mod tests {
         let mut out = Vec::new();
         collect_files(&tree, &mut out, 3);
         assert_eq!(out.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod extension_keybinding_tests {
+    use super::*;
+
+    fn installed(name: &str, manifest: &str) -> ascode_ext::InstalledExtension {
+        let root =
+            std::env::temp_dir().join(format!("ascode-keybinding-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), manifest).unwrap();
+        ascode_ext::InstalledExtension {
+            manifest: ascode_ext::load_manifest(&root.join("package.json")).unwrap(),
+            root,
+        }
+    }
+
+    #[test]
+    fn a_key_an_extension_declares_becomes_a_live_binding() {
+        let keys = installed(
+            "live",
+            r#"{"name":"keys","version":"1.0.0","contributes":{"keybindings":[
+                {"key":"ctrl+alt+d","command":"demoKeys.hello"},
+                {"key":"ctrl+alt+e","command":"demoKeys.other","when":"editorFocus"},
+                {"key":"ctrl+","command":"demoKeys.broken"}
+            ]}}"#,
+        );
+        let bindings = extension_keybindings(&[keys]);
+        assert_eq!(bindings.len(), 2, "the unparseable key is dropped");
+        assert_eq!(bindings[0].command, "demoKeys.hello");
+        assert!(bindings[0].when.is_none());
+
+        let mut keymap = Keymap::with_defaults();
+        for binding in bindings {
+            keymap.register(binding);
+        }
+
+        let mut resolver = ascode_keymap::Resolver::default();
+        let context = ascode_keymap::ContextMap::from_pairs(&[("editorFocus", "false")]);
+        let chord = ascode_keymap::KeyChord::parse("ctrl+alt+d").unwrap();
+        match resolver.press(&keymap, chord, &context) {
+            ascode_keymap::Resolution::Command { command, .. } => {
+                assert_eq!(command, "demoKeys.hello")
+            }
+            other => panic!("expected the extension command, got {other:?}"),
+        }
+
+        let mut resolver = ascode_keymap::Resolver::default();
+        let chord = ascode_keymap::KeyChord::parse("ctrl+alt+e").unwrap();
+        assert!(matches!(
+            resolver.press(&keymap, chord.clone(), &context),
+            ascode_keymap::Resolution::None
+        ));
+        let context = ascode_keymap::ContextMap::from_pairs(&[("editorFocus", "true")]);
+        let mut resolver = ascode_keymap::Resolver::default();
+        assert!(matches!(
+            resolver.press(&keymap, chord, &context),
+            ascode_keymap::Resolution::Command { .. }
+        ));
     }
 }
