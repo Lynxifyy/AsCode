@@ -14,7 +14,7 @@ crates/
   ascode-workspace   documents, file tree, literal/regex search, git status
   ascode-terminal    PTY sessions
   ascode-scm         source control: git binary, plus a pure-Rust reader for Android
-  ascode-ext         extension manifests, activation events, extension host
+  ascode-ext         extension manifests, activation events, JavaScript host
   ascode-ui          layout, tabs, viewport, hit-testing, minimap models
   ascode-platform    paths, atomic writes, clipboard, Android storage
   ascode-gui         the workbench (egui), shared by desktop and Android
@@ -26,7 +26,7 @@ android/             Gradle project that packages libascode_android.so
 ## Build
 
 ```bash
-cargo test --workspace        # 376 unit tests
+cargo test --workspace        # 382 unit tests
 cargo test -p ascode-auth -- --ignored   # talks to GitHub (device code, token)
 cargo run -p ascode-gui       # desktop workbench
 cargo run -p ascode-cli -- info README.md
@@ -82,10 +82,28 @@ ascode ext list
 inside the app (Android has no shell). A package unpacks into
 `<data dir>/extensions/<publisher>.<name>-<version>/`, its `package.json` is
 read, its contributed commands appear in the palette, and the Extensions view
-lists it. Running an extension's JavaScript is not supported yet: the commands
-it contributes are visible and say so when run, and the declarative parts of a
-manifest (languages, grammars, themes, snippets, keybindings) are the next
-pieces to consume.
+lists it.
+
+Extension code runs. `ascode-ext` embeds Boa, a JavaScript engine written in
+Rust, so the same host works on a phone: the extension's `main` is loaded as a
+CommonJS module with a `vscode` object in scope, `activate(context)` is called,
+`require('./helper')` and `require('./data.json')` resolve inside the extension
+folder and nowhere else, and every command it registers with
+`commands.registerCommand` becomes a palette entry that executes its callback.
+Messages from `window.showInformationMessage` land in the status bar and the
+output panel.
+
+```bash
+ascode ext run demoWordCount.run     # activate everything, call one command
+```
+
+The API surface is the part extensions actually reach for: `commands`
+(register, execute, getCommands), `window` (messages, output channels, quick
+pick, input box, progress, status bar), `workspace` (folders, configuration,
+file and document events), `Uri`, `EventEmitter`, `Disposable`, positions,
+ranges, selections, diagnostics and language provider registration. Anything
+outside it throws inside the extension rather than taking the editor down, and
+a failing `activate` is reported against the extension that failed.
 
 ## Signing in to GitHub
 

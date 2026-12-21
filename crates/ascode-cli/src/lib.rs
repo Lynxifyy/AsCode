@@ -49,7 +49,11 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
                 Some(path) => ext_install(Path::new(path)),
                 None => usage("ext install <file.vsix>"),
             },
-            _ => usage("ext <list|install>"),
+            Some("run") => match args.get(2) {
+                Some(command) => ext_run(command),
+                None => usage("ext run <command>"),
+            },
+            _ => usage("ext <list|install|run>"),
         },
         "bench" => bench(),
         other => {
@@ -80,6 +84,34 @@ fn ext_list() -> i32 {
         );
     }
     0
+}
+
+fn ext_run(command: &str) -> i32 {
+    let dir = extensions_dir();
+    let mut runtime = match ascode_ext::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("cannot start the extension host: {error}");
+            return 1;
+        }
+    };
+    for extension in ascode_ext::scan(&dir) {
+        if let Err(error) = runtime.activate(&extension) {
+            eprintln!("{} failed to activate: {error}", extension.manifest.id());
+        }
+    }
+    let outcome = runtime.run(command);
+    for line in runtime.take_log() {
+        println!("{}", line.trim_end());
+    }
+    match outcome {
+        ascode_ext::runtime::Outcome::Ran => 0,
+        ascode_ext::runtime::Outcome::Unknown => {
+            eprintln!("no installed extension registered `{command}`");
+            1
+        }
+        ascode_ext::runtime::Outcome::Failed => 1,
+    }
 }
 
 fn ext_install(vsix: &Path) -> i32 {
@@ -127,6 +159,7 @@ fn print_help() {
          bench                run the buffer benchmark\n  \
          ext list             list installed extensions\n  \
          ext install <vsix>   install a VS Code extension package\n  \
+         ext run <command>    run a command an extension registered\n  \
          version              print version",
         env!("CARGO_PKG_VERSION")
     );

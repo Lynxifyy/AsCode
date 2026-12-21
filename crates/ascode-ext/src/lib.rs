@@ -37,6 +37,8 @@ pub struct Engines {
     pub vscode: Option<String>,
 }
 
+pub mod runtime;
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ContributedCommand {
     pub command: String,

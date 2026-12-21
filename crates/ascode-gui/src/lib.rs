@@ -829,6 +829,8 @@ pub struct EditorApp {
     testing: testing::State,
     run: run::State,
     extensions: extensions::State,
+    /// The JavaScript host that runs installed extensions, when it starts.
+    extension_host: Option<ascode_ext::runtime::Runtime>,
     accounts: accounts::State,
     splash: Option<splash::Splash>,
     wizard: Option<wizard::Wizard>,
@@ -1042,8 +1044,24 @@ impl EditorApp {
         }
 
         let extensions_dir = ascode_platform::PlatformPaths::resolve().extensions_dir();
-        for (id, title) in ascode_ext::Host::from_dir(&extensions_dir).contributed_commands() {
+        let installed_extensions = ascode_ext::scan(&extensions_dir);
+        for (id, title) in
+            ascode_ext::Host::new(installed_extensions.clone()).contributed_commands()
+        {
             commands.register(Command::new(id, title).with_category("Extension"));
+        }
+        let mut extension_host = ascode_ext::runtime::Runtime::new().ok();
+        if let Some(host) = extension_host.as_mut() {
+            for extension in &installed_extensions {
+                if let Err(error) = host.activate(extension) {
+                    log::warn!("{}: {error}", extension.manifest.id());
+                }
+            }
+            for id in host.registered() {
+                if commands.get(&id).is_none() {
+                    commands.register(Command::new(id.clone(), id).with_category("Extension"));
+                }
+            }
         }
 
         if ascode_platform::PlatformKind::current() == ascode_platform::PlatformKind::Android {
@@ -1117,6 +1135,7 @@ impl EditorApp {
             testing: testing::State::default(),
             run: run::State::default(),
             extensions: extensions::State::default(),
+            extension_host,
             accounts,
             splash: Some(splash),
             wizard,
@@ -1790,16 +1809,26 @@ impl EditorApp {
                 self.status = "Reload needs a restart of the app".into()
             }
             other => {
-                let dir = ascode_platform::PlatformPaths::resolve().extensions_dir();
-                let from_extension = ascode_ext::Host::from_dir(&dir)
-                    .contributed_commands()
-                    .iter()
-                    .any(|(id, _)| id == other);
-                self.status = if from_extension {
-                    format!("{other} is provided by an extension; running its JavaScript needs the extension host")
-                } else {
-                    format!("Command not wired to the UI yet: {other}")
+                let mut outcome = ascode_ext::runtime::Outcome::Unknown;
+                let mut lines = Vec::new();
+                if let Some(host) = self.extension_host.as_mut() {
+                    outcome = host.run(other);
+                    lines = host.take_log();
+                }
+                let message = match outcome {
+                    ascode_ext::runtime::Outcome::Ran => lines
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| format!("{other} ran")),
+                    ascode_ext::runtime::Outcome::Failed => lines
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| format!("{other} failed; see the log")),
+                    ascode_ext::runtime::Outcome::Unknown => {
+                        format!("Command not wired to the UI yet: {other}")
+                    }
                 };
+                self.notify(message);
             }
         }
         let _ = font_size;
@@ -7233,6 +7262,14 @@ impl EditorApp {
         }
         match ascode_ext::install_vsix(vsix, &dir) {
             Ok(installed) => {
+                if let Some(host) = self.extension_host.as_mut() {
+                    if let Err(error) = host.activate(&installed) {
+                        self.notify(format!(
+                            "{} failed to activate: {error}",
+                            installed.manifest.id()
+                        ));
+                    }
+                }
                 for command in &installed.manifest.contributes.commands {
                     self.commands.register(
                         Command::new(command.command.clone(), command.title.clone())

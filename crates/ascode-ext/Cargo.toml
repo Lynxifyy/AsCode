@@ -9,6 +9,7 @@ authors = ["Lynxifyy <Lynxifyy@proton.me>"]
 repository = "https://github.com/Lynxifyy/AsCode"
 
 [dependencies]
+boa_engine = { version = "0.19", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 zip = { workspace = true }
