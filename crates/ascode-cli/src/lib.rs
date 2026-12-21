@@ -43,11 +43,68 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
             Some(path) => info(Path::new(path)),
             None => usage("info <file>"),
         },
+        "ext" => match args.get(1).map(String::as_str) {
+            Some("list") => ext_list(),
+            Some("install") => match args.get(2) {
+                Some(path) => ext_install(Path::new(path)),
+                None => usage("ext install <file.vsix>"),
+            },
+            _ => usage("ext <list|install>"),
+        },
         "bench" => bench(),
         other => {
             eprintln!("unknown command `{other}`");
             print_help();
             2
+        }
+    }
+}
+
+fn extensions_dir() -> std::path::PathBuf {
+    ascode_platform::PlatformPaths::resolve().extensions_dir()
+}
+
+fn ext_list() -> i32 {
+    let dir = extensions_dir();
+    let installed = ascode_ext::scan(&dir);
+    if installed.is_empty() {
+        println!("no extensions installed in {}", dir.display());
+        return 0;
+    }
+    for extension in installed {
+        println!(
+            "{}  {}  {}",
+            extension.manifest.id(),
+            extension.manifest.version,
+            extension.root.display()
+        );
+    }
+    0
+}
+
+fn ext_install(vsix: &Path) -> i32 {
+    let dir = extensions_dir();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!("cannot create {}: {error}", dir.display());
+        return 1;
+    }
+    match ascode_ext::install_vsix(vsix, &dir) {
+        Ok(installed) => {
+            println!(
+                "installed {} {} into {}",
+                installed.manifest.id(),
+                installed.manifest.version,
+                installed.root.display()
+            );
+            let commands = installed.manifest.contributes.commands.len();
+            if commands > 0 {
+                println!("{commands} command(s) contributed");
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
         }
     }
 }
@@ -68,6 +125,8 @@ fn print_help() {
          status [dir]         git status summary\n  \
          info <file>          document statistics\n  \
          bench                run the buffer benchmark\n  \
+         ext list             list installed extensions\n  \
+         ext install <vsix>   install a VS Code extension package\n  \
          version              print version",
         env!("CARGO_PKG_VERSION")
     );

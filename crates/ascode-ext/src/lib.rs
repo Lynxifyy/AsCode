@@ -181,6 +181,63 @@ pub fn scan(dir: &Path) -> Vec<InstalledExtension> {
     extensions
 }
 
+/// Install a `.vsix` package: a zip whose payload lives under `extension/`.
+/// The package is unpacked into `<dir>/<publisher>.<name>-<version>/`, the same
+/// layout `scan` reads back.
+pub fn install_vsix(vsix: &Path, dir: &Path) -> Result<InstalledExtension, ExtError> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(vsix).map_err(|e| ExtError::Io(e.to_string()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| ExtError::Parse(format!("{vsix:?}: {e}")))?;
+
+    let manifest = {
+        let mut entry = archive
+            .by_name("extension/package.json")
+            .map_err(|_| ExtError::Parse("the package has no extension/package.json".into()))?;
+        let mut text = String::new();
+        entry
+            .read_to_string(&mut text)
+            .map_err(|e| ExtError::Io(e.to_string()))?;
+        ExtensionManifest::from_json(&text)?
+    };
+
+    let version = if manifest.version.is_empty() {
+        "0.0.0".to_string()
+    } else {
+        manifest.version.clone()
+    };
+    let root = dir.join(format!("{}-{version}", manifest.id()));
+    std::fs::create_dir_all(&root).map_err(|e| ExtError::Io(e.to_string()))?;
+
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| ExtError::Parse(e.to_string()))?;
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        let Ok(relative) = path.strip_prefix("extension") else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let target = root.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| ExtError::Io(e.to_string()))?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ExtError::Io(e.to_string()))?;
+        }
+        let mut out = std::fs::File::create(&target).map_err(|e| ExtError::Io(e.to_string()))?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| ExtError::Io(e.to_string()))?;
+    }
+
+    Ok(InstalledExtension { root, manifest })
+}
+
 #[derive(Debug, Default)]
 pub struct Host {
     extensions: Vec<InstalledExtension>,
@@ -335,5 +392,92 @@ mod tests {
             ext.main_path(),
             Some(PathBuf::from("/ext/./out/extension.js"))
         );
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ascode-ext-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_vsix(path: &Path, entries: &[(&str, &str)]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        for (name, body) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn installs_a_vsix_package_and_scan_finds_it() {
+        let base = scratch("install");
+        let vsix = base.join("demo.vsix");
+        write_vsix(
+            &vsix,
+            &[
+                (
+                    "extension/package.json",
+                    r#"{"name":"demo","publisher":"acme","version":"1.2.3",
+                        "contributes":{"commands":[{"command":"demo.run","title":"Run Demo"}]}}"#,
+                ),
+                ("extension/out/extension.js", "exports.activate = () => {};"),
+            ],
+        );
+        let dir = base.join("extensions");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let installed = install_vsix(&vsix, &dir).unwrap();
+        assert_eq!(installed.manifest.id(), "acme.demo");
+        assert!(installed.root.ends_with("acme.demo-1.2.3"));
+        assert!(installed.root.join("out/extension.js").is_file());
+
+        let scanned = scan(&dir);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(
+            scanned[0].manifest.contributes.commands[0].command,
+            "demo.run"
+        );
+        assert!(Host::new(scanned)
+            .contributed_commands()
+            .iter()
+            .any(|(id, _)| id == "demo.run"));
+    }
+
+    #[test]
+    fn refuses_a_package_without_a_manifest() {
+        let base = scratch("no-manifest");
+        let vsix = base.join("broken.vsix");
+        write_vsix(&vsix, &[("readme.md", "not an extension")]);
+        let dir = base.join("extensions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = install_vsix(&vsix, &dir).unwrap_err();
+        assert!(matches!(error, ExtError::Parse(_)));
+        assert!(scan(&dir).is_empty());
+    }
+
+    #[test]
+    fn install_keeps_the_payload_inside_the_extension_folder() {
+        let base = scratch("escape");
+        let vsix = base.join("escape.vsix");
+        write_vsix(
+            &vsix,
+            &[
+                (
+                    "extension/package.json",
+                    r#"{"name":"escape","version":"1.0.0"}"#,
+                ),
+                ("other/file.txt", "outside the payload"),
+            ],
+        );
+        let dir = base.join("extensions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let installed = install_vsix(&vsix, &dir).unwrap();
+        assert!(!installed.root.join("file.txt").exists());
+        assert!(!dir.join("file.txt").exists());
     }
 }

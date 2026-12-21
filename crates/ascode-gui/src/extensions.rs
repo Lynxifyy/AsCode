@@ -36,9 +36,16 @@ impl Row {
     }
 }
 
+pub struct InstalledRow {
+    pub id: String,
+    pub label: String,
+    pub version: String,
+}
+
 #[derive(Default)]
 pub struct State {
     pub rows: Vec<Row>,
+    pub installed: Vec<InstalledRow>,
     loaded: bool,
 }
 
@@ -60,6 +67,8 @@ impl State {
                 args: spec.args,
             })
             .collect();
+        self.installed =
+            installed_rows(&ascode_platform::PlatformPaths::resolve().extensions_dir());
         self.loaded = true;
     }
 
@@ -85,6 +94,17 @@ pub fn settings_value(
     Value::Object(map)
 }
 
+pub fn installed_rows(dir: &std::path::Path) -> Vec<InstalledRow> {
+    ascode_ext::scan(dir)
+        .into_iter()
+        .map(|extension| InstalledRow {
+            id: extension.manifest.id(),
+            label: extension.manifest.label(),
+            version: extension.manifest.version,
+        })
+        .collect()
+}
+
 pub fn view(ui: &mut egui::Ui, state: &mut State, colors: &chrome::Colors) -> Action {
     let mut action = Action::None;
     ui.add_space(6.0);
@@ -104,6 +124,37 @@ pub fn view(ui: &mut egui::Ui, state: &mut State, colors: &chrome::Colors) -> Ac
             }
         });
     });
+    if !state.installed.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("INSTALLED EXTENSIONS")
+                    .size(10.5)
+                    .color(colors.muted),
+            );
+        });
+        ui.add_space(4.0);
+        for row in &state.installed {
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(RichText::new(&row.label).size(12.5).color(colors.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("v{}", row.version))
+                            .size(11.0)
+                            .color(colors.muted),
+                    );
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(RichText::new(&row.id).size(10.5).color(colors.muted));
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(6.0);
+    }
     ui.add_space(4.0);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -284,5 +335,29 @@ mod tests {
         let value = single_server("gopls", &[]);
         assert_eq!(value["command"], "gopls");
         assert_eq!(value["args"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn installed_rows_read_the_extension_folder() {
+        let base = std::env::temp_dir().join(format!("ascode-ext-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("acme.demo-1.2.3")).unwrap();
+        std::fs::write(
+            base.join("acme.demo-1.2.3/package.json"),
+            r#"{"name":"demo","publisher":"acme","version":"1.2.3","displayName":"Demo"}"#,
+        )
+        .unwrap();
+        let rows = installed_rows(&base);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "acme.demo");
+        assert_eq!(rows[0].label, "Demo");
+        assert_eq!(rows[0].version, "1.2.3");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installed_rows_is_empty_without_a_folder() {
+        let missing = std::env::temp_dir().join("ascode-ext-missing-dir");
+        assert!(installed_rows(&missing).is_empty());
     }
 }

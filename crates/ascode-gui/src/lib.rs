@@ -1040,6 +1040,11 @@ impl EditorApp {
             commands.register(command.clone());
         }
 
+        let extensions_dir = ascode_platform::PlatformPaths::resolve().extensions_dir();
+        for (id, title) in ascode_ext::Host::from_dir(&extensions_dir).contributed_commands() {
+            commands.register(Command::new(id, title).with_category("Extension"));
+        }
+
         if ascode_platform::PlatformKind::current() == ascode_platform::PlatformKind::Android {
             seed_workspace(&root);
         }
@@ -1779,7 +1784,18 @@ impl EditorApp {
             "workbench.action.reloadWindow" => {
                 self.status = "Reload needs a restart of the app".into()
             }
-            other => self.status = format!("Command not wired to the UI yet: {other}"),
+            other => {
+                let dir = ascode_platform::PlatformPaths::resolve().extensions_dir();
+                let from_extension = ascode_ext::Host::from_dir(&dir)
+                    .contributed_commands()
+                    .iter()
+                    .any(|(id, _)| id == other);
+                self.status = if from_extension {
+                    format!("{other} is provided by an extension; running its JavaScript needs the extension host")
+                } else {
+                    format!("Command not wired to the UI yet: {other}")
+                };
+            }
         }
         let _ = font_size;
     }

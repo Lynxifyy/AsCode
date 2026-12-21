@@ -11,3 +11,4 @@ repository = "https://github.com/Lynxifyy/AsCode"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+zip = { workspace = true }
