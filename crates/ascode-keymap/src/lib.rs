@@ -462,6 +462,14 @@ impl Keymap {
             ("ctrl+/", "editor.action.commentLine", Some("editorFocus")),
             ("ctrl+backspace", "deleteWordLeft", Some("editorFocus")),
             ("ctrl+delete", "deleteWordRight", Some("editorFocus")),
+            ("ctrl+shift+backspace", "deleteAllLeft", Some("editorFocus")),
+            ("ctrl+shift+delete", "deleteAllRight", Some("editorFocus")),
+            ("ctrl+j", "editor.action.joinLines", Some("editorFocus")),
+            (
+                "shift+alt+i",
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+                Some("editorFocus"),
+            ),
             (
                 "alt+up",
                 "editor.action.moveLinesUpAction",
@@ -704,6 +712,25 @@ mod tests {
         for (chord, command) in [
             ("ctrl+backspace", "deleteWordLeft"),
             ("ctrl+delete", "deleteWordRight"),
+        ] {
+            let chord = KeyChord::parse(chord).unwrap();
+            assert_eq!(map.lookup(&chord, &ctx).unwrap().command, command);
+        }
+    }
+
+    #[test]
+    fn default_map_binds_line_and_selection_helpers() {
+        let map = Keymap::with_defaults();
+        let ctx = ContextMap::from_pairs(&[("editorFocus", "true")]);
+        for (chord, command) in [
+            ("ctrl+shift+backspace", "deleteAllLeft"),
+            ("ctrl+shift+delete", "deleteAllRight"),
+            ("ctrl+j", "editor.action.joinLines"),
+            (
+                "shift+alt+i",
+                "editor.action.insertCursorAtEndOfEachLineSelected",
+            ),
+            ("shift+alt+up", "editor.action.copyLinesUpAction"),
         ] {
             let chord = KeyChord::parse(chord).unwrap();
             assert_eq!(map.lookup(&chord, &ctx).unwrap().command, command);

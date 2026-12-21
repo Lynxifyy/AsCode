@@ -1624,6 +1624,90 @@ impl EditorApp {
                 set.map_positions(|p| Position::new(p.line, u32::MAX));
                 ops::insert_at_cursors(buffer, &set, "\n")
             }),
+            "editor.action.insertLineBefore" => self.line_op(|buffer, cursors| {
+                let mut set = cursors.clone();
+                set.map_positions(|p| Position::new(p.line, 0));
+                ops::insert_at_cursors(buffer, &set, "\n")
+            }),
+            "editor.action.copyLinesUpAction" => self.line_op(ops::duplicate_lines_up),
+            "editor.action.joinLines" => self.line_op(ops::join_lines),
+            "editor.action.transposeLetters" => self.line_op(ops::transpose_letters),
+            "editor.action.transformToUppercase" => self.case_op(ops::Case::Upper),
+            "editor.action.transformToLowercase" => self.case_op(ops::Case::Lower),
+            "editor.action.transformToTitlecase" => self.case_op(ops::Case::Title),
+            "editor.action.sortLinesAscending" => {
+                self.line_op(|buffer, cursors| ops::sort_lines(buffer, cursors, false))
+            }
+            "editor.action.sortLinesDescending" => {
+                self.line_op(|buffer, cursors| ops::sort_lines(buffer, cursors, true))
+            }
+            "deleteAllLeft" => {
+                self.line_op(|buffer, cursors| ops::delete_to_line_edge(buffer, cursors, false))
+            }
+            "deleteAllRight" => {
+                self.line_op(|buffer, cursors| ops::delete_to_line_edge(buffer, cursors, true))
+            }
+            "editor.action.indentLines" => {
+                let unit = self.indent_unit();
+                self.line_op(move |buffer, cursors| ops::indent_lines(buffer, cursors, &unit, 1))
+            }
+            "editor.action.outdentLines" => {
+                let unit = self.indent_unit();
+                self.line_op(move |buffer, cursors| ops::indent_lines(buffer, cursors, &unit, -1))
+            }
+            "editor.action.trimTrailingWhitespace" => {
+                let changed = self
+                    .open
+                    .get_mut(doc_index)
+                    .map(|doc| ops::trim_trailing_whitespace(&mut doc.buffer))
+                    .unwrap_or(false);
+                if changed {
+                    self.after_buffer_edit(doc_index);
+                    self.notify("Trailing whitespace trimmed");
+                } else {
+                    self.notify("No trailing whitespace");
+                }
+            }
+            "editor.action.insertCursorAtEndOfEachLineSelected" => {
+                let mut info = None;
+                if let Some(doc) = self.open.get_mut(doc_index) {
+                    let cursors = doc.buffer.cursors().clone();
+                    let next = ops::cursors_at_line_ends(&doc.buffer, &cursors);
+                    doc.buffer.set_cursors(next);
+                    let primary = doc.buffer.cursors().primary();
+                    let caret = caret_of(&doc.text, primary.active.line, primary.active.character);
+                    let anchor = caret_of(&doc.text, primary.anchor.line, primary.anchor.character);
+                    info = Some((primary.active, caret, anchor, doc.buffer.cursors().len()));
+                }
+                if let Some((active, caret, anchor, count)) = info {
+                    self.caret_char = caret;
+                    self.pending_selection = Some((anchor, caret));
+                    self.cursor = active;
+                    self.status = format!("{count} cursors");
+                }
+            }
+            "workbench.action.closeQuickOpen" => {
+                self.palette = None;
+                self.find.open = false;
+                self.find.focus = false;
+                self.completion = None;
+            }
+            "workbench.action.quickOpenPreviousRecentlyUsedEditor" => self.cycle_tab(-1),
+            "workbench.action.closeOtherEditors" => {
+                let keep = self.open.get(self.active).map(|doc| doc.path.clone());
+                for index in (0..self.open.len()).rev() {
+                    let same = keep.as_deref() == Some(self.open[index].path.as_path());
+                    if !same {
+                        self.close_tab(index + 1);
+                    }
+                }
+            }
+            "workbench.action.closeEditorsToTheRight" => {
+                let first = self.active + 1;
+                for index in (first..self.open.len()).rev() {
+                    self.close_tab(index + 1);
+                }
+            }
             "ascode.action.toggleTheme" => {
                 self.theme = if self.theme.kind == ascode_syntax::ThemeKind::Dark {
                     Theme::light()
@@ -1725,6 +1809,23 @@ impl EditorApp {
             self.pending_selection = Some((anchor, active));
             self.cursor = position;
         }
+    }
+
+    fn indent_unit(&self) -> String {
+        if self.settings.insert_spaces() {
+            " ".repeat(self.settings.tab_size().max(1) as usize)
+        } else {
+            "\t".to_string()
+        }
+    }
+
+    fn case_op(&mut self, case: ops::Case) {
+        if let Some(doc) = self.open.get_mut(self.active) {
+            let cursors = doc.buffer.cursors().clone();
+            let next = ops::transform_case(&mut doc.buffer, &cursors, case);
+            doc.buffer.set_cursors(next);
+        }
+        self.after_buffer_edit(self.active);
     }
 
     fn line_op(&mut self, op: impl Fn(&mut TextBuffer, &CursorSet) -> CursorSet) {
@@ -8200,6 +8301,25 @@ mod tests {
             assert!(
                 body.contains(&format!("\"{id}\"")),
                 "{id} is in the palette but has no arm in run_command"
+            );
+        }
+    }
+
+    #[test]
+    fn every_default_keybinding_reaches_a_handler() {
+        let source = include_str!("lib.rs");
+        let start = source.find("fn run_command").expect("run_command");
+        let end = source[start..]
+            .find("\n    fn ")
+            .map(|offset| start + offset)
+            .unwrap_or(source.len());
+        let body = &source[start..end];
+        for binding in ascode_keymap::Keymap::with_defaults().bindings() {
+            assert!(
+                body.contains(&format!("\"{}\"", binding.command)),
+                "{} runs {} but run_command has no arm for it",
+                binding.chords[0].display(),
+                binding.command
             );
         }
     }

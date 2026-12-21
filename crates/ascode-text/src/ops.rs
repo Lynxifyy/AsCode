@@ -422,6 +422,275 @@ pub fn delete_word_at_cursors(
     CursorSet::new(items, 0)
 }
 
+/// Text case applied by [`transform_case`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    Upper,
+    Lower,
+    Title,
+}
+
+fn clamp_position(buf: &TextBuffer, pos: Position) -> Position {
+    let line = pos.line.min(buf.line_count().saturating_sub(1));
+    Position::new(line, pos.character.min(buf.line_len_utf16(line)))
+}
+
+fn title_case(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word_start = true;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            if word_start {
+                out.extend(ch.to_uppercase());
+                word_start = false;
+            } else {
+                out.extend(ch.to_lowercase());
+            }
+        } else {
+            out.push(ch);
+            word_start = true;
+        }
+    }
+    out
+}
+
+/// Copy the selected lines above themselves.
+pub fn duplicate_lines_up(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    let (start, end) = block_bounds(buf, first, last);
+    let block = buf.slice(start, end);
+    let copy = if block.ends_with('\n') {
+        block
+    } else {
+        format!("{block}\n")
+    };
+    buf.insert_bytes(start, &copy);
+    shift_lines(cursors, (last - first + 1) as i64)
+}
+
+/// Change the case of every selection, or of the word under a bare caret.
+pub fn transform_case(buf: &mut TextBuffer, cursors: &CursorSet, case: Case) -> CursorSet {
+    let mut edits = Vec::new();
+    for selection in cursors.items() {
+        let range = if selection.is_empty() {
+            buf.word_range(selection.active)
+        } else {
+            Range::new(selection.start(), selection.end())
+        };
+        if range.is_empty() {
+            continue;
+        }
+        let text = buf.slice(buf.offset_at(range.start), buf.offset_at(range.end));
+        let changed = match case {
+            Case::Upper => text.to_uppercase(),
+            Case::Lower => text.to_lowercase(),
+            Case::Title => title_case(&text),
+        };
+        if changed != text {
+            edits.push(TextEdit::replace(range, changed));
+        }
+    }
+    if edits.is_empty() || buf.apply_edits(edits).is_err() {
+        return cursors.clone();
+    }
+    let items = cursors
+        .items()
+        .iter()
+        .map(|s| Selection::new(clamp_position(buf, s.anchor), clamp_position(buf, s.active)))
+        .collect();
+    CursorSet::new(items, cursors.primary_index())
+}
+
+/// Sort the selected lines in place.
+pub fn sort_lines(buf: &mut TextBuffer, cursors: &CursorSet, descending: bool) -> CursorSet {
+    let (first, last) = selected_lines(cursors);
+    let (start, end) = block_bounds(buf, first, last);
+    let block = buf.slice(start, end);
+    let trailing = block.ends_with('\n');
+    let body = block.strip_suffix('\n').unwrap_or(&block);
+    if !body.contains('\n') {
+        return cursors.clone();
+    }
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    lines.sort_by(|a, b| if descending { b.cmp(a) } else { a.cmp(b) });
+    let mut sorted = lines.join("\n");
+    if trailing {
+        sorted.push('\n');
+    }
+    if sorted == block {
+        return cursors.clone();
+    }
+    buf.replace_bytes(start, end, &sorted);
+    CursorSet::single(Selection::cursor(Position::new(first, 0)))
+}
+
+/// Join the selected lines into one, trimming the indentation between them.
+pub fn join_lines(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let (first, mut last) = selected_lines(cursors);
+    if last == first && first + 1 < buf.line_count() {
+        last = first + 1;
+    }
+    if last == first {
+        return cursors.clone();
+    }
+    let (start, end) = block_bounds(buf, first, last);
+    let block = buf.slice(start, end);
+    let trailing = block.ends_with('\n');
+    let body = block.strip_suffix('\n').unwrap_or(&block);
+    let mut joined = String::new();
+    for (i, line) in body.split('\n').enumerate() {
+        if i == 0 {
+            joined.push_str(line.trim_end());
+        } else if !line.trim().is_empty() {
+            if !joined.is_empty() && !joined.ends_with(' ') {
+                joined.push(' ');
+            }
+            joined.push_str(line.trim());
+        }
+    }
+    let content = joined.len();
+    if trailing {
+        joined.push('\n');
+    }
+    buf.replace_bytes(start, end, &joined);
+    let caret = buf.position_at(start + content);
+    CursorSet::single(Selection::cursor(caret))
+}
+
+/// Strip trailing spaces and tabs from every line. Returns whether it changed.
+pub fn trim_trailing_whitespace(buf: &mut TextBuffer) -> bool {
+    let text = buf.text();
+    let mut edits = Vec::new();
+    for (number, line) in text.split('\n').enumerate() {
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if trimmed.len() == line.len() {
+            continue;
+        }
+        let keep = crate::utf16_len(trimmed);
+        edits.push(TextEdit::delete(Range::new(
+            Position::new(number as u32, keep),
+            Position::new(number as u32, crate::utf16_len(line)),
+        )));
+    }
+    if edits.is_empty() {
+        return false;
+    }
+    buf.apply_edits(edits).is_ok()
+}
+
+/// Delete from the caret to the start (`forward = false`) or the end of its
+/// line, joining lines when the caret already sits on the edge.
+pub fn delete_to_line_edge(buf: &mut TextBuffer, cursors: &CursorSet, forward: bool) -> CursorSet {
+    let mut edits = Vec::new();
+    for selection in cursors.items() {
+        if !selection.is_empty() {
+            edits.push(TextEdit::delete(Range::new(
+                selection.start(),
+                selection.end(),
+            )));
+            continue;
+        }
+        let caret = selection.active;
+        if forward {
+            let end = buf.line_len_utf16(caret.line);
+            if caret.character < end {
+                edits.push(TextEdit::delete(Range::new(
+                    caret,
+                    Position::new(caret.line, end),
+                )));
+            } else if caret.line + 1 < buf.line_count() {
+                edits.push(TextEdit::delete(Range::new(
+                    caret,
+                    Position::new(caret.line + 1, 0),
+                )));
+            }
+        } else if caret.character > 0 {
+            edits.push(TextEdit::delete(Range::new(
+                Position::new(caret.line, 0),
+                caret,
+            )));
+        } else if caret.line > 0 {
+            let previous = caret.line - 1;
+            edits.push(TextEdit::delete(Range::new(
+                Position::new(previous, buf.line_len_utf16(previous)),
+                caret,
+            )));
+        }
+    }
+    if edits.is_empty() {
+        return cursors.clone();
+    }
+    let Ok(applied) = buf.apply_edits(edits) else {
+        return cursors.clone();
+    };
+    CursorSet::new(carets_after(buf, &applied), 0)
+}
+
+/// Swap the two characters around each caret, then step past them.
+pub fn transpose_letters(buf: &mut TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let mut edits = Vec::new();
+    for selection in cursors.items() {
+        let line = selection.active.line;
+        let text = buf.line(line).to_string();
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() < 2 {
+            continue;
+        }
+        let byte = crate::utf16_col_to_byte(&text, selection.active.character);
+        let column = text[..byte].chars().count();
+        if column == 0 {
+            continue;
+        }
+        let right = column.min(chars.len() - 1);
+        let left = right - 1;
+        let start = crate::utf16_len(&chars[..left].iter().collect::<String>());
+        let end = crate::utf16_len(&chars[..=right].iter().collect::<String>());
+        edits.push(TextEdit::replace(
+            Range::new(Position::new(line, start), Position::new(line, end)),
+            format!("{}{}", chars[right], chars[left]),
+        ));
+    }
+    if edits.is_empty() {
+        return cursors.clone();
+    }
+    let Ok(applied) = buf.apply_edits(edits) else {
+        return cursors.clone();
+    };
+    let mut delta: i64 = 0;
+    let items = applied
+        .iter()
+        .map(|edit| {
+            let at = (edit.start as i64 + delta + edit.inserted.len() as i64).max(0) as usize;
+            delta += edit.inserted.len() as i64 - edit.removed.len() as i64;
+            Selection::cursor(buf.position_at(at))
+        })
+        .collect();
+    CursorSet::new(items, 0)
+}
+
+/// Put a caret at the end of every line covered by a selection.
+pub fn cursors_at_line_ends(buf: &TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let mut items = Vec::new();
+    for selection in cursors.items() {
+        if selection.is_empty() {
+            items.push(*selection);
+            continue;
+        }
+        let first = selection.start().line;
+        let mut last = selection.end().line;
+        if selection.end().character == 0 && last > first {
+            last -= 1;
+        }
+        for line in first..=last {
+            items.push(Selection::cursor(Position::new(
+                line,
+                buf.line_len_utf16(line),
+            )));
+        }
+    }
+    CursorSet::new(items, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +936,111 @@ mod tests {
         let after = delete_forward_at_cursors(&mut buf, &cursors);
         assert_eq!(buf.text(), "ab");
         assert_eq!(after, cursors);
+    }
+
+    #[test]
+    fn transform_case_covers_upper_lower_and_title() {
+        let mut buf = TextBuffer::new("hello world\nsecond line");
+        let set = CursorSet::single(Selection::new(Position::new(0, 0), Position::new(0, 11)));
+        transform_case(&mut buf, &set, Case::Upper);
+        assert_eq!(buf.line(0), "HELLO WORLD");
+        transform_case(&mut buf, &set, Case::Title);
+        assert_eq!(buf.line(0), "Hello World");
+        transform_case(&mut buf, &set, Case::Lower);
+        assert_eq!(buf.line(0), "hello world");
+    }
+
+    #[test]
+    fn transform_case_falls_back_to_the_word_under_the_caret() {
+        let mut buf = TextBuffer::new("let alpha = 1;");
+        transform_case(&mut buf, &cursor(0, 6), Case::Upper);
+        assert_eq!(buf.line(0), "let ALPHA = 1;");
+    }
+
+    #[test]
+    fn sort_lines_orders_the_selected_block_both_ways() {
+        let mut buf = TextBuffer::new("b\na\nc\n");
+        let set = || CursorSet::single(Selection::new(Position::new(0, 0), Position::new(2, 1)));
+        sort_lines(&mut buf, &set(), false);
+        assert_eq!(buf.text(), "a\nb\nc\n");
+        sort_lines(&mut buf, &set(), true);
+        assert_eq!(buf.text(), "c\nb\na\n");
+    }
+
+    #[test]
+    fn sort_lines_ignores_a_single_line() {
+        let mut buf = TextBuffer::new("only\n");
+        let set = CursorSet::single(Selection::cursor(Position::new(0, 1)));
+        sort_lines(&mut buf, &set, false);
+        assert_eq!(buf.text(), "only\n");
+    }
+
+    #[test]
+    fn join_lines_trims_the_indentation_between_lines() {
+        let mut buf = TextBuffer::new("fn main() {\n    let x = 1;\n}\n");
+        let after = join_lines(&mut buf, &cursor(0, 0));
+        assert_eq!(buf.text(), "fn main() { let x = 1;\n}\n");
+        assert_eq!(after.primary().active, Position::new(0, 22));
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_reports_whether_it_changed() {
+        let mut buf = TextBuffer::new("a  \nb\t\nc");
+        assert!(trim_trailing_whitespace(&mut buf));
+        assert_eq!(buf.text(), "a\nb\nc");
+        assert!(!trim_trailing_whitespace(&mut buf));
+    }
+
+    #[test]
+    fn delete_to_line_edge_stops_at_the_line_bounds() {
+        let mut buf = TextBuffer::new("alpha beta\nsecond");
+        delete_to_line_edge(&mut buf, &cursor(0, 5), false);
+        assert_eq!(buf.line(0), " beta");
+        let mut buf = TextBuffer::new("alpha beta\nsecond");
+        delete_to_line_edge(&mut buf, &cursor(0, 5), true);
+        assert_eq!(buf.line(0), "alpha");
+    }
+
+    #[test]
+    fn delete_to_line_edge_joins_lines_at_column_zero() {
+        let mut buf = TextBuffer::new("first\nsecond");
+        let after = delete_to_line_edge(&mut buf, &cursor(1, 0), false);
+        assert_eq!(buf.text(), "firstsecond");
+        assert_eq!(after.primary().active, Position::new(0, 5));
+    }
+
+    #[test]
+    fn transpose_letters_swaps_around_the_caret() {
+        let mut buf = TextBuffer::new("abc");
+        let after = transpose_letters(&mut buf, &cursor(0, 2));
+        assert_eq!(buf.line(0), "acb");
+        assert_eq!(after.primary().active, Position::new(0, 3));
+    }
+
+    #[test]
+    fn transpose_letters_swaps_the_last_pair_at_the_line_end() {
+        let mut buf = TextBuffer::new("ab");
+        transpose_letters(&mut buf, &cursor(0, 2));
+        assert_eq!(buf.line(0), "ba");
+    }
+
+    #[test]
+    fn cursors_at_line_ends_covers_each_selected_line() {
+        let buf = TextBuffer::new("aa\nbbb\nc");
+        let set = cursors_at_line_ends(
+            &buf,
+            &CursorSet::single(Selection::new(Position::new(0, 0), Position::new(1, 2))),
+        );
+        assert_eq!(set.len(), 2);
+        assert!(set.items().iter().any(|s| s.active == Position::new(0, 2)));
+        assert!(set.items().iter().any(|s| s.active == Position::new(1, 3)));
+    }
+
+    #[test]
+    fn duplicate_lines_up_copies_the_block_above() {
+        let mut buf = TextBuffer::new("one\ntwo\nthree");
+        let after = duplicate_lines_up(&mut buf, &cursor(1, 1));
+        assert_eq!(buf.text(), "one\ntwo\ntwo\nthree");
+        assert_eq!(after.primary().active, Position::new(2, 1));
     }
 }
