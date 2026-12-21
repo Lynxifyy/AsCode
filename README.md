@@ -26,7 +26,7 @@ android/             Gradle project that packages libascode_android.so
 ## Build
 
 ```bash
-cargo test --workspace        # 382 unit tests
+cargo test --workspace        # 384 unit tests
 cargo test -p ascode-auth -- --ignored   # talks to GitHub (device code, token)
 cargo run -p ascode-gui       # desktop workbench
 cargo run -p ascode-cli -- info README.md
@@ -92,6 +92,14 @@ folder and nowhere else, and every command it registers with
 `commands.registerCommand` becomes a palette entry that executes its callback.
 Messages from `window.showInformationMessage` land in the status bar and the
 output panel.
+
+Extensions also see the file you are looking at. Before a command runs, the
+active document is handed over as `window.activeTextEditor`: `document.getText()`,
+`lineAt`, `lineCount`, `positionAt`, `offsetAt`, `getWordRangeAtPosition` and
+ranges work, and `editor.edit(builder)` changes the buffer you are editing —
+`builder.replace`, `insert` and `delete` are applied to the open document and
+mark it dirty, exactly as if you had typed. Nothing is written to disk until
+you save.
 
 ```bash
 ascode ext run demoWordCount.run     # activate everything, call one command

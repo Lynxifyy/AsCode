@@ -18,11 +18,22 @@ use boa_engine::{js_string, Context, JsString, JsValue, NativeFunction, Source};
 
 use crate::{ExtError, InstalledExtension};
 
+/// A change an extension asked for, in line/column coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+    pub text: String,
+}
+
 #[derive(Default)]
 struct Shared {
     root: PathBuf,
     log: Vec<String>,
     registered: Vec<String>,
+    edits: Vec<Edit>,
 }
 
 thread_local! {
@@ -139,6 +150,26 @@ impl Runtime {
         }
     }
 
+    /// Show an extension what the editor is holding, as `window.activeTextEditor`.
+    pub fn set_active_document(
+        &mut self,
+        path: &str,
+        language: &str,
+        text: &str,
+    ) -> Result<(), ExtError> {
+        let document = serde_json::json!({ "path": path, "language": language, "text": text });
+        let code = format!("__ascodeSetDocument({document})");
+        self.context
+            .eval(Source::from_bytes(&code))
+            .map(|_| ())
+            .map_err(|e| ExtError::Parse(format!("{e}")))
+    }
+
+    /// Changes the extension made through `editor.edit`, oldest first.
+    pub fn take_edits(&mut self) -> Vec<Edit> {
+        self.with_shared(|state| std::mem::take(&mut state.edits))
+    }
+
     /// Everything the extension logged or reported, oldest first.
     pub fn take_log(&mut self) -> Vec<String> {
         self.with_shared(|state| std::mem::take(&mut state.log))
@@ -196,6 +227,28 @@ fn host_call(
             },
             "register" => {
                 state.registered.push(payload);
+                String::new()
+            }
+            "edit" => {
+                if let Ok(serde_json::Value::Array(ops)) =
+                    serde_json::from_str::<serde_json::Value>(&payload)
+                {
+                    for op in ops {
+                        let number =
+                            |key: &str| op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        state.edits.push(Edit {
+                            start_line: number("sl"),
+                            start_character: number("sc"),
+                            end_line: number("el"),
+                            end_character: number("ec"),
+                            text: op
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        });
+                    }
+                }
                 String::new()
             }
             "message" | "output" | "error" => {
@@ -436,6 +489,112 @@ fn prelude(id: u64) -> String {
     return 'activated';
   }};
 
+  globalThis.__ascodeSetDocument = function (spec) {{
+    var starts = [0];
+    for (var i = 0; i < spec.text.length; i++) {{
+      if (spec.text.charCodeAt(i) === 10) starts.push(i + 1);
+    }}
+    function lineEnd(index) {{
+      var end = index + 1 < starts.length ? starts[index + 1] - 1 : spec.text.length;
+      if (end > starts[index] && spec.text.charCodeAt(end - 1) === 13) end--;
+      return end;
+    }}
+    function lineText(index) {{
+      if (index < 0 || index >= starts.length) return '';
+      return spec.text.slice(starts[index], lineEnd(index));
+    }}
+    function offsetAt(position) {{
+      var line = Math.max(0, Math.min(position.line, starts.length - 1));
+      var limit = lineEnd(line) - starts[line];
+      return starts[line] + Math.max(0, Math.min(position.character, limit));
+    }}
+    function positionAt(offset) {{
+      var value = Math.max(0, Math.min(offset, spec.text.length));
+      var low = 0, high = starts.length - 1;
+      while (low < high) {{
+        var mid = Math.ceil((low + high) / 2);
+        if (starts[mid] <= value) low = mid; else high = mid - 1;
+      }}
+      return new vscode.Position(low, value - starts[low]);
+    }}
+    var document = {{
+      uri: vscode.Uri.file(spec.path),
+      fileName: spec.path,
+      languageId: spec.language,
+      version: 1,
+      isDirty: false,
+      isUntitled: false,
+      isClosed: false,
+      eol: spec.text.indexOf('\r\n') >= 0 ? 2 : 1,
+      lineCount: starts.length,
+      getText: function (range) {{
+        if (!range) return spec.text;
+        return spec.text.slice(offsetAt(range.start), offsetAt(range.end));
+      }},
+      lineAt: function (line) {{
+        var text = lineText(line);
+        var firstNonWhitespace = 0;
+        while (firstNonWhitespace < text.length && /\s/.test(text[firstNonWhitespace])) firstNonWhitespace++;
+        return {{
+          lineNumber: line,
+          text: text,
+          range: new vscode.Range(line, 0, line, text.length),
+          rangeIncludingLineBreak: new vscode.Range(line, 0, line, text.length),
+          firstNonWhitespaceCharacterIndex: firstNonWhitespace,
+          isEmptyOrWhitespace: text.trim().length === 0
+        }};
+      }},
+      positionAt: positionAt,
+      offsetAt: offsetAt,
+      getWordRangeAtPosition: function (position) {{
+        var text = lineText(position.line);
+        var start = position.character;
+        while (start > 0 && /[A-Za-z0-9_$]/.test(text[start - 1])) start--;
+        var end = position.character;
+        while (end < text.length && /[A-Za-z0-9_$]/.test(text[end])) end++;
+        if (end === start) return undefined;
+        return new vscode.Range(position.line, start, position.line, end);
+      }},
+      validateRange: function (range) {{ return range; }},
+      validatePosition: function (position) {{ return position; }},
+      save: function () {{ return Promise.resolve(true); }}
+    }};
+    var editor = {{
+      document: document,
+      selection: new vscode.Selection(0, 0, 0, 0),
+      selections: [new vscode.Selection(0, 0, 0, 0)],
+      options: {{ tabSize: 4, insertSpaces: true }},
+      viewColumn: 1,
+      edit: function (callback) {{
+        var ops = [];
+        var builder = {{
+          replace: function (range, value) {{
+            ops.push({{ sl: range.start.line, sc: range.start.character, el: range.end.line, ec: range.end.character, text: String(value) }});
+          }},
+          insert: function (position, value) {{
+            ops.push({{ sl: position.line, sc: position.character, el: position.line, ec: position.character, text: String(value) }});
+          }},
+          delete: function (range) {{
+            ops.push({{ sl: range.start.line, sc: range.start.character, el: range.end.line, ec: range.end.character, text: '' }});
+          }},
+          setEndOfLine: function () {{}}
+        }};
+        try {{ callback(builder); }}
+        catch (error) {{ host('error', String((error && error.stack) || error)); return Promise.resolve(false); }}
+        if (ops.length) host('edit', JSON.stringify(ops));
+        return Promise.resolve(true);
+      }},
+      revealRange: function () {{}},
+      setDecorations: function () {{}},
+      insertSnippet: function () {{ return Promise.resolve(true); }}
+    }};
+    vscode.window.activeTextEditor = editor;
+    vscode.window.visibleTextEditors = [editor];
+    vscode.workspace.textDocuments = [document];
+    globalThis.__ascodeDocument = document;
+    return 'ok';
+  }};
+
   globalThis.__ascodeRun = function (id) {{
     var fn = registry[id];
     if (!fn) return 'missing';
@@ -605,5 +764,93 @@ mod tests {
         runtime.activate(&demo).unwrap();
         let log = runtime.take_log();
         assert_eq!(log, vec!["error: blocked".to_string()]);
+    }
+
+    #[test]
+    fn a_command_can_read_the_active_document() {
+        let demo = extension(
+            "document",
+            &[
+                ("package.json", MANIFEST),
+                (
+                    "extension.js",
+                    r#"
+                    const vscode = require('vscode');
+                    exports.activate = () => {
+                        vscode.commands.registerCommand('demo.report', () => {
+                            const editor = vscode.window.activeTextEditor;
+                            const document = editor.document;
+                            const words = document.getText().split(/\s+/).filter(Boolean).length;
+                            vscode.window.showInformationMessage(
+                                words + ' words, ' + document.lineCount + ' lines, second: ' + document.lineAt(1).text
+                            );
+                        });
+                    };
+                    "#,
+                ),
+            ],
+        );
+        let mut runtime = Runtime::new().unwrap();
+        runtime.activate(&demo).unwrap();
+        runtime
+            .set_active_document("/tmp/demo.txt", "plaintext", "one two\nthree four five\n")
+            .unwrap();
+        assert_eq!(runtime.run("demo.report"), Outcome::Ran);
+        assert_eq!(
+            runtime.take_log(),
+            vec!["info: 5 words, 3 lines, second: three four five".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_command_can_edit_the_active_document() {
+        let demo = extension(
+            "edit",
+            &[
+                ("package.json", MANIFEST),
+                (
+                    "extension.js",
+                    r#"
+                    const vscode = require('vscode');
+                    exports.activate = () => {
+                        vscode.commands.registerCommand('demo.shout', () => {
+                            const editor = vscode.window.activeTextEditor;
+                            const document = editor.document;
+                            return editor.edit((builder) => {
+                                builder.replace(new vscode.Range(0, 0, 0, 3), 'HELLO');
+                                builder.insert(new vscode.Position(1, 0), '> ');
+                            }).then(() => vscode.window.showInformationMessage('edited ' + document.fileName));
+                        });
+                    };
+                    "#,
+                ),
+            ],
+        );
+        let mut runtime = Runtime::new().unwrap();
+        runtime.activate(&demo).unwrap();
+        runtime
+            .set_active_document("/tmp/demo.txt", "plaintext", "one\ntwo\n")
+            .unwrap();
+        assert_eq!(runtime.run("demo.shout"), Outcome::Ran);
+        assert_eq!(
+            runtime.take_edits(),
+            vec![
+                Edit {
+                    start_line: 0,
+                    start_character: 0,
+                    end_line: 0,
+                    end_character: 3,
+                    text: "HELLO".into()
+                },
+                Edit {
+                    start_line: 1,
+                    start_character: 0,
+                    end_line: 1,
+                    end_character: 0,
+                    text: "> ".into()
+                },
+            ]
+        );
+        assert!(runtime.take_edits().is_empty());
     }
 }

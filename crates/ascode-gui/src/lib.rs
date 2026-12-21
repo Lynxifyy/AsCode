@@ -1811,9 +1811,40 @@ impl EditorApp {
             other => {
                 let mut outcome = ascode_ext::runtime::Outcome::Unknown;
                 let mut lines = Vec::new();
+                let mut edits = Vec::new();
+                let document = self.open.get(self.active).map(|doc| {
+                    (
+                        doc.path.to_string_lossy().to_string(),
+                        doc.language.clone(),
+                        doc.text.clone(),
+                    )
+                });
                 if let Some(host) = self.extension_host.as_mut() {
+                    if let Some((path, language, text)) = &document {
+                        let _ = host.set_active_document(path, language, text);
+                    }
                     outcome = host.run(other);
                     lines = host.take_log();
+                    edits = host.take_edits();
+                }
+                if !edits.is_empty() {
+                    let edits: Vec<ascode_lsp::TextEdit> = edits
+                        .iter()
+                        .map(|edit| ascode_lsp::TextEdit {
+                            range: ascode_lsp::Range {
+                                start: ascode_lsp::Position {
+                                    line: edit.start_line,
+                                    character: edit.start_character,
+                                },
+                                end: ascode_lsp::Position {
+                                    line: edit.end_line,
+                                    character: edit.end_character,
+                                },
+                            },
+                            new_text: edit.text.clone(),
+                        })
+                        .collect();
+                    self.apply_edits_to_active(&edits);
                 }
                 let message = match outcome {
                     ascode_ext::runtime::Outcome::Ran => lines
