@@ -182,6 +182,8 @@ struct OpenDocument {
     gutter_dirty: bool,
     /// When the buffer last changed, or when the gutter last refreshed.
     gutter_touched: Option<std::time::Instant>,
+    /// Merge conflicts in the text, re-scanned whenever the buffer changes.
+    conflicts: Vec<ascode_scm::Conflict>,
 }
 
 /// Where a snippet can still send the caret.
@@ -220,9 +222,21 @@ impl OpenDocument {
             gutter: Vec::new(),
             gutter_dirty: true,
             gutter_touched: None,
+            conflicts: Vec::new(),
         };
         doc.rehighlight();
+        doc.refresh_conflicts();
         doc
+    }
+
+    /// Re-scan for conflict markers. The cheap `contains` keeps the scan off
+    /// every keystroke in the common case of a file with no conflicts.
+    fn refresh_conflicts(&mut self) {
+        self.conflicts = if self.text.contains("<<<<<<<") {
+            ascode_scm::conflicts(&self.text)
+        } else {
+            Vec::new()
+        };
     }
 
     /// Switch the lexer for this buffer. Used by the status bar picker and by
@@ -331,6 +345,7 @@ impl OpenDocument {
             .replace_typing(Range::new(start, end), &replacement);
         self.dirty = true;
         self.rehighlight();
+        self.refresh_conflicts();
     }
 }
 
@@ -2111,6 +2126,7 @@ impl EditorApp {
             doc.gutter_dirty = true;
             doc.gutter_touched = Some(std::time::Instant::now());
             doc.rehighlight();
+            doc.refresh_conflicts();
             let primary = doc.buffer.cursors().primary();
             let position = primary.active;
             let anchor = primary.anchor;
@@ -2128,6 +2144,38 @@ impl EditorApp {
             self.pending_selection = Some((anchor, active));
             self.cursor = position;
         }
+    }
+
+    /// Replace one conflict with the chosen side (or both sides) in a single
+    /// undoable edit, then re-scan so the banner reflects what is left.
+    fn resolve_conflict(
+        &mut self,
+        doc_index: usize,
+        conflict: usize,
+        side: Option<ascode_scm::Side>,
+    ) {
+        let Some(doc) = self.open.get_mut(doc_index) else {
+            return;
+        };
+        let Some(resolved) = ascode_scm::resolve(&doc.text, conflict, side) else {
+            return;
+        };
+        let end = doc.buffer.position_at(doc.text.len());
+        let edit = ascode_text::TextEdit::replace(Range::new(Position::ZERO, end), &resolved);
+        if doc.buffer.type_edits(vec![edit]).is_err() {
+            return;
+        }
+        self.after_buffer_edit(doc_index);
+        let left = self
+            .open
+            .get(doc_index)
+            .map(|doc| doc.conflicts.len())
+            .unwrap_or(0);
+        self.status = if left == 0 {
+            "All merge conflicts resolved".to_string()
+        } else {
+            format!("{left} merge conflict(s) left")
+        };
     }
 
     /// Typing an opener over a selection wraps it instead of replacing it.
@@ -5533,6 +5581,53 @@ impl EditorApp {
 
     /// One editor pane: gutter, text and the caret decorations.
     fn editor_body(&mut self, ui: &mut egui::Ui, index: usize) -> Option<egui::Rect> {
+        // Conflicts are resolved before the widget is built, so the rest of
+        // this frame already draws the resolved text.
+        let conflicts = self
+            .open
+            .get(index)
+            .map(|doc| doc.conflicts.clone())
+            .unwrap_or_default();
+        if !conflicts.is_empty() {
+            let line = if index == self.active {
+                self.cursor.line as usize
+            } else {
+                conflicts[0].start
+            };
+            let current = conflicts
+                .iter()
+                .position(|conflict| conflict.start <= line && line <= conflict.end)
+                .unwrap_or(0);
+            let warning = egui::Color32::from_rgb(0xCC, 0xA7, 0x00);
+            let mut choice = None;
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Merge conflict {} of {}",
+                        current + 1,
+                        conflicts.len()
+                    ))
+                    .size(11.0)
+                    .color(warning),
+                );
+                for (label, side) in [
+                    ("Accept Current", Some(ascode_scm::Side::Current)),
+                    ("Accept Incoming", Some(ascode_scm::Side::Incoming)),
+                    ("Accept Both", None),
+                ] {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new(label).size(10.0)))
+                        .clicked()
+                    {
+                        choice = Some((current, side));
+                    }
+                }
+            });
+            if let Some((conflict, side)) = choice {
+                self.resolve_conflict(index, conflict, side);
+            }
+        }
         let theme = self.theme.clone();
         let font_size = self.settings.get_i64("editor.fontSize").unwrap_or(14) as f32;
         let needs_job = self.needs_job;
@@ -5639,6 +5734,36 @@ impl EditorApp {
             })
             .inner;
         paint_overview(ui, viewport, &decorations, line_count);
+        if !conflicts.is_empty() {
+            let tint = egui::Color32::from_rgba_unmultiplied(0xF1, 0x4C, 0x4C, 24);
+            let painter = ui.painter();
+            for conflict in &conflicts {
+                let from = output
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(caret_of(
+                        text,
+                        conflict.start as u32,
+                        0,
+                    )))
+                    .translate(output.galley_pos.to_vec2());
+                let to = output
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(caret_of(
+                        text,
+                        conflict.end as u32 + 1,
+                        0,
+                    )))
+                    .translate(output.galley_pos.to_vec2());
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(output.text_clip_rect.left(), from.top()),
+                    egui::pos2(
+                        output.text_clip_rect.right(),
+                        to.top().max(from.top() + from.height()),
+                    ),
+                );
+                painter.rect_filled(rect, 0.0, tint);
+            }
+        }
         if active {
             self.reveal_caret = false;
         }

@@ -24,6 +24,7 @@ from `cargo xtask parity`.
 | Emmet HTML abbreviations (`>`, `+`, `.`, `#`, `[]`, `{}`, `*n`, `$`) | done | `ascode-syntax::emmet` |
 | Inline and side-by-side diff views | done | `ascode-gui::scm` |
 | Hunk-level stage / unstage | done | `ascode-scm::apply_hunks`, `ascode-gui::scm` |
+| Merge conflict banner (accept current / incoming / both, diff3 base) | done | `ascode-scm::merge`, `ascode-gui` |
 | Minimap, decorations, hit-testing | partial (models) | `ascode-ui` |
 
 ## Workbench
