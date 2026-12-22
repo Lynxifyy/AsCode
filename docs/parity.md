@@ -21,7 +21,7 @@ from `cargo xtask parity`.
 | Indent guides | done | `ascode-gui` |
 | Auto-closing pairs, type-over, wrap selection | done | `ascode-gui::editing` |
 | Column cursors (add cursor up/down, cursors to line ends) | done | `ascode-text::ops` |
-| Box selection by mouse drag | missing (needs a custom text widget) | — |
+| Box selection (Alt+drag) with visible multi-cursor carets | done | `ascode-gui` |
 | Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
 | Smart select expand / shrink (word, brackets, quotes, line, document) | done | `ascode-text::smart`, `ascode-gui` |
 | Emmet HTML abbreviations (`>`, `+`, `.`, `#`, `[]`, `{}`, `*n`, `$`) | done | `ascode-syntax::emmet` |

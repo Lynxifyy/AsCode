@@ -535,6 +535,76 @@ fn paint_gutter(ui: &egui::Ui, rect: egui::Rect, decorations: &[LineDecoration],
     }
 }
 
+/// Paint the carets and selections that are not the widget's own, which is
+/// what makes multi-cursor and column blocks visible.
+#[allow(clippy::too_many_arguments)]
+fn paint_secondary_cursors(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    cursors: &CursorSet,
+    row_of_line: &[Option<u32>],
+    display_map: &[usize],
+    text: &str,
+    buffer: &TextBuffer,
+    colors: &Colors,
+    font_size: f32,
+    row_height: f32,
+) {
+    if cursors.len() < 2 {
+        return;
+    }
+    let font = egui::FontId::monospace(font_size);
+    let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' '));
+    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+    let primary = cursors.primary_index();
+    let selection_fill = egui::Color32::from_rgba_unmultiplied(
+        colors.accent.r(),
+        colors.accent.g(),
+        colors.accent.b(),
+        70,
+    );
+    let caret_stroke = egui::Stroke::new(1.5_f32, colors.accent);
+    for (index, selection) in cursors.items().iter().enumerate() {
+        if index == primary {
+            continue;
+        }
+        let (start, end) = (selection.start(), selection.end());
+        for line in start.line..=end.line {
+            let Some(row) = row_of_line.get(line as usize).copied().flatten() else {
+                continue;
+            };
+            let top = output.galley_pos.y + row as f32 * row_height;
+            let from = if line == start.line {
+                start.character
+            } else {
+                0
+            };
+            let to = if line == end.line {
+                end.character
+            } else {
+                buffer.line_len_utf16(line)
+            };
+            let left = output.galley_pos.x + from as f32 * char_width;
+            let right = output.galley_pos.x + to as f32 * char_width;
+            if right > left {
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(left, top),
+                    egui::pos2(right, top + row_height),
+                );
+                painter.rect_filled(rect, 0.0, selection_fill);
+            }
+        }
+        let caret = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(display_of(
+                display_map,
+                caret_of(text, end.line, end.character),
+            )))
+            .translate(output.galley_pos.to_vec2());
+        painter.vline(caret.center().x, caret.y_range(), caret_stroke);
+    }
+}
+
 /// Draw a fold chevron beside every line that starts a block. A right-pointing
 /// chevron means the block is folded.
 fn paint_fold_glyphs(
@@ -6250,6 +6320,49 @@ impl EditorApp {
             self.reveal_caret = false;
         }
 
+        if active {
+            paint_secondary_cursors(
+                ui,
+                &output,
+                doc.buffer.cursors(),
+                &doc.row_of_line,
+                &doc.display_map,
+                &doc.text,
+                &doc.buffer,
+                &self.colors,
+                font_size,
+                row_height,
+            );
+        }
+        // Alt+drag selects a rectangle: the widget only knows about its own
+        // linear selection, so the block is built from its two corners when the
+        // drag ends.
+        let mut column_drag = false;
+        if active && ui.input(|input| input.modifiers.alt) && output.response.drag_stopped() {
+            if let Some(range) = output.cursor_range {
+                let at = |index: usize| {
+                    doc.buffer
+                        .position_at(byte_of(&doc.text, source_of(&doc.display_map, index)))
+                };
+                let (a, b) = (at(range.secondary.index), at(range.primary.index));
+                let (first, last) = (a.line.min(b.line), a.line.max(b.line));
+                let (from, to) = (a.character.min(b.character), a.character.max(b.character));
+                let mut selections = Vec::new();
+                for line in first..=last {
+                    let end = to.min(doc.buffer.line_len_utf16(line));
+                    let start = from.min(end);
+                    selections.push(Selection::new(
+                        Position::new(line, start),
+                        Position::new(line, end),
+                    ));
+                }
+                if !selections.is_empty() {
+                    let primary = selections.len() - 1;
+                    doc.buffer.set_cursors(CursorSet::new(selections, primary));
+                    column_drag = true;
+                }
+            }
+        }
         // A caret this frame placed by a command or a keystroke handler wins
         // over the widget's, which still reports the cursor it had when it
         // drew. Reading it back would undo the move and make the next
@@ -6408,7 +6521,7 @@ impl EditorApp {
         // commands (Ctrl+D, indent, comment) act on what the user clicked or
         // dragged. It only happens when the widget moved the caret itself, so
         // a multi-cursor set from a command survives the next frame.
-        if active && applied.is_none() {
+        if active && applied.is_none() && !column_drag {
             if let Some((anchor, head)) = moved {
                 if head != was_caret {
                     let selection = Selection::new(
