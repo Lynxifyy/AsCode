@@ -2,17 +2,20 @@
 """Draw the AsCode launcher icon and write every density.
 
 The mark is the VS Code silhouette, recoloured to an orange gradient, with the
-Android robot sitting in the notch. Keeping the geometry here means the icon can
-be regenerated at any size without a design tool.
+Android mascot peeking out of the notch on the light grey tile of the supplied
+artwork. Keeping the geometry here means the icon can be regenerated at any size
+without a design tool:
 
     python3 android/tools/make_icon.py
+    python3 android/tools/make_icon.py --background F5F5F5
 """
 
+import argparse
 import re
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageDraw
 
 # Silhouette of the mark in a 100x100 box: the body, two flaps and the spine.
 # The notch triangle is punched out afterwards.
@@ -48,6 +51,9 @@ SPINE = (
 )
 NOTCH = [(75.0152, 27.2989), (45.1091, 50.0), (75.0152, 72.7012)]
 
+BACKDROP = (242, 242, 242)
+GRADIENT = 256
+SUPERSAMPLE = 4
 LIGHT = (247, 169, 59)
 DARK = (214, 106, 32)
 ROBOT = (61, 220, 132)
@@ -142,87 +148,90 @@ def mark_mask(size: int) -> Image.Image:
 
 def gradient(size: int) -> Image.Image:
     """Light orange at the top right, darker at the bottom left."""
-    image = Image.new("RGB", (size, size))
-    pixels = image.load()
-    for y in range(size):
-        for x in range(size):
-            t = min(1.0, max(0.0, (x + (size - y)) / (2 * size)))
-            pixels[x, y] = tuple(round(DARK[c] + (LIGHT[c] - DARK[c]) * t) for c in range(3))
-    return image
+    base = Image.new("RGB", (GRADIENT, GRADIENT))
+    pixels = base.load()
+    for y in range(GRADIENT):
+        for x in range(GRADIENT):
+            t = min(1.0, max(0.0, (x + (GRADIENT - y)) / (2 * GRADIENT)))
+            pixels[x, y] = tuple(
+                round(DARK[c] + (LIGHT[c] - DARK[c]) * t) for c in range(3)
+            )
+    return base.resize((size, size), Image.LANCZOS) if size != GRADIENT else base
 
 
 def robot(size: int) -> Image.Image:
     """Android head: dome, two antennae, two eyes."""
-    head = size
-    width = head
-    height = int(head * 0.72)
+    width = float(size)
+    height = width * 0.72
+    top = size * 0.16
     layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    left = (size - width) / 2
-    top = head * 0.12
-    draw.pieslice([left, top, left + width, top + height * 2], 180, 360, fill=ROBOT)
-    stroke = max(2, int(head * 0.09))
+    draw.pieslice([0, top, width, top + height * 2], 180, 360, fill=ROBOT)
+    stroke = max(2, int(width * 0.075))
     for direction in (-1, 1):
-        x = left + (0 if direction < 0 else width)
-        draw.line(
-            [(x, top + height * 0.26), (x + direction * head * 0.24, top - head * 0.13)],
-            fill=ROBOT,
-            width=stroke,
-        )
-    eye = max(2, int(head * 0.10))
-    for offset in (-0.20, 0.20):
-        cx = size / 2 + offset * width
-        cy = top + height * 0.42
+        root = (width * 0.5 + direction * width * 0.22, top + height * 0.30)
+        tip = (root[0] + direction * width * 0.20, root[1] - height * 0.55)
+        draw.line([root, tip], fill=ROBOT, width=stroke)
+    eye = max(2, int(width * 0.095))
+    for offset in (-0.18, 0.18):
+        cx = width * 0.5 + offset * width
+        cy = top + height * 0.45
         draw.ellipse([cx - eye, cy - eye, cx + eye, cy + eye], fill=WHITE)
     return layer
 
 
-def compose(size: int, padding: float, rounded: bool) -> Image.Image:
-    """Mark on a white tile, optionally with rounded corners."""
-    inner = int(size * (1 - 2 * padding))
-    offset = (size - inner) // 2
-    tinted = gradient(inner).convert("RGBA")
-    tinted.putalpha(mark_mask(inner))
-    # The robot lives in the notch and is clipped by it, exactly as in the
-    # supplied artwork.
-    robot_size = int(inner * 0.34)
-    art = robot(robot_size)
-    robot_x = int(inner * 0.655) - robot_size // 2
-    robot_y = int(inner * 0.45) - robot_size // 2
-    full = Image.new("RGBA", (inner, inner), (0, 0, 0, 0))
-    full.paste(art, (robot_x, robot_y))
-    notch = Image.new("L", (inner, inner), 0)
-    ImageDraw.Draw(notch).polygon(
-        [(x * inner / 100, y * inner / 100) for x, y in NOTCH], fill=255
+def art(size: int) -> Image.Image:
+    """The mark and the robot on a transparent square, no backdrop."""
+    layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    # The mascot is drawn first and the mark over it, so it reads as peeking out
+    # of the notch instead of being clipped to a triangle.
+    robot_size = int(size * 0.19)
+    head = robot(robot_size)
+    center = (size * 0.585, size * 0.50)
+    layer.alpha_composite(
+        head, (int(center[0] - robot_size / 2), int(center[1] - robot_size / 2))
     )
-    full.putalpha(ImageChops.multiply(full.split()[3], notch))
-    tinted.alpha_composite(full)
+    mark = gradient(size).convert("RGBA")
+    mark.putalpha(mark_mask(size))
+    layer.alpha_composite(mark)
+    return layer
 
-    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    if rounded:
-        radius = int(size * 0.22)
-        ImageDraw.Draw(canvas).rounded_rectangle(
-            [0, 0, size - 1, size - 1], radius=radius, fill=WHITE + (255,)
-        )
-    else:
-        canvas = Image.new("RGBA", (size, size), WHITE + (255,))
-    canvas.alpha_composite(tinted, (offset, offset))
-    return canvas
+
+def compose(size: int, padding: float) -> Image.Image:
+    """The art on the grey tile, full bleed and square like the original."""
+    big = size * SUPERSAMPLE
+    inner = int(big * (1 - 2 * padding))
+    offset = (big - inner) // 2
+    canvas = Image.new("RGBA", (big, big), BACKDROP + (255,))
+    canvas.alpha_composite(art(inner), (offset, offset))
+    return canvas.resize((size, size), Image.LANCZOS)
 
 
 def round_icon(size: int) -> Image.Image:
     """Same art, cropped to a circle for launchers that ask for it."""
-    square = compose(size, 0.16, False)
-    mask = Image.new("L", (size * 4, size * 4), 0)
-    ImageDraw.Draw(mask).ellipse([0, 0, size * 4 - 1, size * 4 - 1], fill=255)
-    square.putalpha(mask.resize((size, size), Image.LANCZOS))
-    return square
+    big = size * SUPERSAMPLE
+    square = compose(big, 0.10)
+    mask = Image.new("L", (big, big), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, big - 1, big - 1], fill=255)
+    square.putalpha(mask)
+    return square.resize((size, size), Image.LANCZOS)
 
 
 DENSITIES = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    global BACKDROP
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--background",
+        default="%02X%02X%02X" % BACKDROP,
+        help="tile colour as RRGGBB (default: the artwork's light grey)",
+    )
+    args = parser.parse_args(argv)
+    red, green, blue = bytes.fromhex(args.background)
+    BACKDROP = (red, green, blue)
+
     res = Path(__file__).resolve().parents[1] / "app/src/main/res"
     if not res.is_dir():
         print(f"missing {res}", file=sys.stderr)
@@ -230,14 +239,17 @@ def main() -> int:
     for name, size in DENSITIES.items():
         folder = res / f"mipmap-{name}"
         folder.mkdir(parents=True, exist_ok=True)
-        compose(size, 0.12, True).save(folder / "ic_launcher.png")
+        compose(size, 0.07).save(folder / "ic_launcher.png")
         round_icon(size).save(folder / "ic_launcher_round.png")
         print(f"wrote {folder}/ic_launcher.png ({size}px)")
 
     # Adaptive icon: launchers crop the outer third, so the art sits in the
-    # middle 288 of the 432 canvas.
-    foreground = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
-    foreground.alpha_composite(compose(216, 0.0, False), (108, 108))
+    # middle 288 of the 432 canvas, on a transparent layer - the background
+    # colour comes from the drawable, not from the foreground.
+    big = 432 * SUPERSAMPLE
+    foreground = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    foreground.alpha_composite(art(288 * SUPERSAMPLE), (72 * SUPERSAMPLE, 72 * SUPERSAMPLE))
+    foreground = foreground.resize((432, 432), Image.LANCZOS)
     for name, size in (("xhdpi", 216), ("xxhdpi", 324), ("xxxhdpi", 432)):
         foreground.resize((size, size), Image.LANCZOS).save(
             res / f"mipmap-{name}" / "ic_launcher_foreground.png"
@@ -248,7 +260,7 @@ def main() -> int:
     (res / "values/ic_launcher_background.xml").write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n'
         "<resources>\n"
-        '    <color name="ic_launcher_background">#FFFFFF</color>\n'
+        '    <color name="ic_launcher_background">#F2F2F2</color>\n'
         "</resources>\n"
     )
     adaptive = (
