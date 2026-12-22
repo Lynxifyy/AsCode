@@ -2435,7 +2435,6 @@ impl EditorApp {
     /// Fold every block, or unfold everything.
     fn fold_all(&mut self, fold: bool) {
         let active = self.active;
-        let tab_width = self.settings.tab_size();
         let caret = self.caret_char;
         {
             let Some(doc) = self.open.get_mut(active) else {
@@ -2451,7 +2450,6 @@ impl EditorApp {
         }
         self.needs_job = true;
         self.pending_caret = Some(caret);
-        let _ = tab_width;
     }
 
     /// Apply a fold toggle to `line` in document `doc_index`.
