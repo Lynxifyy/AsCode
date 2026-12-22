@@ -274,3 +274,46 @@ pub fn view(ui: &mut egui::Ui, tab: &mut MergeTab, colors: &Colors) -> Action {
     }
     action
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab() -> MergeTab {
+        MergeTab::new(
+            "conflicted.rs".into(),
+            PathBuf::from("/tmp/conflicted.rs"),
+            "a\n<<<<<<< ours\n1\n=======\n2\n>>>>>>> theirs\nb\n<<<<<<< ours\n3\n=======\n4\n>>>>>>> theirs\n".into(),
+        )
+    }
+
+    #[test]
+    fn choices_drive_the_result() {
+        let mut tab = tab();
+        assert_eq!(tab.conflicts.len(), 2);
+        assert_eq!(tab.resolved(), 0);
+        assert_eq!(tab.result().1, 2);
+        tab.set_all(Choice::Current);
+        assert_eq!(tab.resolved(), 2);
+        let (text, open) = tab.result();
+        assert_eq!(text, "a\n1\nb\n3\n");
+        assert_eq!(open, 0);
+        tab.choices[1] = Choice::Both;
+        assert_eq!(tab.result().0, "a\n1\nb\n3\n4\n");
+        tab.choices[1] = Choice::Unresolved;
+        assert_eq!(tab.resolved(), 1);
+        assert_eq!(tab.result().1, 1);
+    }
+
+    #[test]
+    fn a_clean_file_has_nothing_to_resolve() {
+        let tab = MergeTab::new(
+            "clean.rs".into(),
+            PathBuf::from("/tmp/clean.rs"),
+            "a\nb\n".into(),
+        );
+        assert!(tab.conflicts.is_empty());
+        assert_eq!(tab.resolved(), 0);
+        assert_eq!(tab.result(), ("a\nb\n".to_string(), 0));
+    }
+}
