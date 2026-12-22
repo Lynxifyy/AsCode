@@ -51,6 +51,11 @@ The default ignore list is `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`,
 3. Nothing has to be installed on the phone or the desktop: presence uses the
    Discord client that is already running.
 
+Discord has two image slots. The large one is the language (`lang_*`, or
+`ascode_logo` when the language is unknown); the small one is the state badge
+(`state_active`, `state_idle`) on desktop and `platform_android` on a phone,
+where "this is the mobile build" is the more useful fact.
+
 The art is generated, not exported: `python3 crates/ascode-presence/tools/make_assets.py`
 redraws the monogram badges and the AsCode mark.
 

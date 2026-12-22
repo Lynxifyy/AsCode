@@ -67,9 +67,36 @@ fn file_part(snapshot: &PresenceSnapshot, config: &PresenceConfig) -> Option<Str
     }
 }
 
+/// Which badge sits in the small asset slot. Discord has two, and the platform
+/// is the more surprising fact on a phone, while desktop keeps the state there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Desktop,
+    Android,
+}
+
+impl Platform {
+    /// What this build runs on.
+    pub fn here() -> Platform {
+        if cfg!(target_os = "android") {
+            Platform::Android
+        } else {
+            Platform::Desktop
+        }
+    }
+}
+
 /// Build the activity for a snapshot. `None` when the state has nothing to
 /// show (backgrounded), which the caller turns into a `clear`.
 pub fn build(snapshot: &PresenceSnapshot, config: &PresenceConfig) -> Option<DiscordActivity> {
+    build_for(snapshot, config, Platform::here())
+}
+
+pub fn build_for(
+    snapshot: &PresenceSnapshot,
+    config: &PresenceConfig,
+    platform: Platform,
+) -> Option<DiscordActivity> {
     if snapshot.state == ActivityState::Backgrounded {
         return None;
     }
@@ -136,6 +163,17 @@ pub fn build(snapshot: &PresenceSnapshot, config: &PresenceConfig) -> Option<Dis
                 Some("Browsing".to_string()),
             ),
         },
+    };
+
+    let (small_image, small_text) = match platform {
+        Platform::Desktop => (small_image, small_text),
+        Platform::Android => (
+            Some("platform_android".to_string()),
+            Some(match &small_image {
+                Some(image) if image == "state_idle" => "AsCode on Android · Idle".to_string(),
+                _ => "AsCode on Android".to_string(),
+            }),
+        ),
     };
 
     Some(DiscordActivity {
@@ -313,6 +351,23 @@ mod tests {
         assert_eq!(activity.state, None);
         assert_eq!(activity.large_image, "ascode_logo");
         assert_eq!(activity.start_timestamp, None);
+    }
+
+    #[test]
+    fn android_puts_the_phone_in_the_badge_slot() {
+        let activity = build_for(&snapshot(), &config(), Platform::Android).unwrap();
+        assert_eq!(activity.small_image.as_deref(), Some("platform_android"));
+        assert_eq!(activity.small_text.as_deref(), Some("AsCode on Android"));
+        let mut idle = snapshot();
+        idle.state = ActivityState::Idle;
+        let activity = build_for(&idle, &config(), Platform::Android).unwrap();
+        assert_eq!(
+            activity.small_text.as_deref(),
+            Some("AsCode on Android · Idle")
+        );
+        // Desktop keeps the state in that slot.
+        let activity = build_for(&snapshot(), &config(), Platform::Desktop).unwrap();
+        assert_eq!(activity.small_image.as_deref(), Some("state_active"));
     }
 
     #[test]
