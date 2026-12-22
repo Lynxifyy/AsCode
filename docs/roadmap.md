@@ -106,7 +106,7 @@ not build in this order.
 | 9 | Diff/merge editor + git gutter + hunk staging | 4-5 wk | P3, P5 | Aligning two buffers into rows, inline intraline diff, 3-way merge state machine. **Gutter, inline/split diff and hunk staging landed in S3; the 3-way merge editor remains** |
 | 10 | LSP depth: workspace symbols, folding/selection ranges, call+type hierarchy, document links, semantic tokens | 3-4 wk | P3, P5 | Incremental `didChange` and pull diagnostics landed; the rest still needs request plumbing per feature |
 | 11 | Editor depth: folding, sticky scroll, indent guides, bracket colorization + guides, linked editing | 3 wk | P5 | Folding in a single `TextEdit` means owning the row model instead of deferring to egui. **Indent guides and bracket-pair highlight landed in S3** |
-| 12 | Snippets, Emmet, auto-closing/surround pairs, smart select, box selection, ghost-text completions | 3 wk | P3, 11 | A snippet parser with tabstops/transforms, and an inline-text layer egui does not provide. **Snippets landed in S3; the rest remains** |
+| 12 | Snippets, Emmet, auto-closing/surround pairs, smart select, box selection, ghost-text completions | 3 wk | P3, 11 | A snippet parser with tabstops/transforms, and an inline-text layer egui does not provide. **Snippets and Emmet HTML expansion landed in S3; auto-closing, smart select, box selection and ghost text remain** |
 | 13 | Settings/theming: TextMate theme loader, file+product icon themes, JSON-schema `settings.json` with completion and hover | 2-3 wk | P2 | Turning arbitrary theme JSON into the small color set the workbench uses without a CSS layer |
 | 14 | Search: ripgrep-class regex, replace preview/diff, search editor | 2-3 wk | P4 | Streaming results from a parallel walker while the query keeps changing |
 | 15 | Views: Timeline, Output channel selector, `tasks.json` runner with problem matchers, Problems grouping/filtering | 2-3 wk | P4 | Problem matchers are user-supplied regex contracts; Output needs per-service log routing |
@@ -129,7 +129,7 @@ pays immediately.
 | S0 (2-3 wk) | P2, P3, P4, P5, 17 | Enablers + file watching: the first user-visible win, and the plumbing everything else needs |
 | S1 (3-4 wk) | 8 - **delivered** | VT100/xterm grid, truecolor, alt screen, reflow, terminal tabs. The single biggest daily-use gap |
 | S2 (3-4 wk) | 10, 9 | Incremental sync + pull diagnostics **landed**; git gutter + inline/split diff **landed in S3**; hunk staging remains |
-| S3 (3 wk) | 11, 12 | Snippets **landed**; folding, Emmet, smart select and ghost text remain |
+| S3 (3 wk) | 11, 12 | Snippets, Emmet, indent guides and bracket highlight **landed**; folding, smart select and ghost text remain |
 | S4 (3-4 wk) | 14, 15, 16 | Cheap breadth: search, output/tasks/problems, minimap/CodeLens |
 | S5 (3 wk) | P1 | Crate split once the editor file has grown again; do it before the XL items, not after |
 | S6+ (quarters) | 1 -> 2, then 3, 5, 4, 6, 7 | Ecosystem and platform: the multi-month tracks, sequenced by what unlocks the most extensions per month |

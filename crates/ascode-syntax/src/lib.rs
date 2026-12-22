@@ -6,10 +6,12 @@
 //! That keeps highlighting O(visible lines) for edits and lets desktop and
 //! Android share one implementation.
 
+mod emmet;
 mod languages;
 mod theme;
 mod token;
 
+pub use emmet::expand;
 pub use languages::{
     all_language_ids, language_for_id, language_for_path, language_id_for_path, make_language,
     LanguageId,

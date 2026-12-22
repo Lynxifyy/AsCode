@@ -1791,6 +1791,7 @@ impl EditorApp {
                 self.status = format!("Rename symbol in {name}");
             }
             "editor.action.formatDocument" => self.request_format(),
+            "editor.emmet.expandAbbreviation" => self.expand_emmet(),
             "workbench.action.gotoSymbol" => self.request_symbols(),
             "workbench.action.showAllSymbols" => self.request_workspace_symbols(),
             "editor.action.quickFix" => self.request_code_actions(),
@@ -2158,6 +2159,42 @@ impl EditorApp {
             self.pending_selection = Some((anchor, active));
             self.cursor = position;
         }
+    }
+
+    /// Replace the Emmet abbreviation ending at the caret with its markup.
+    /// Only HTML-family documents have an abbreviation grammar here.
+    fn expand_emmet(&mut self) {
+        let active = self.active;
+        let indent = self.indent_unit();
+        let Some(doc) = self.open.get(active) else {
+            return;
+        };
+        if !matches!(doc.language.as_str(), "html" | "xml") {
+            self.notify("Emmet expansion works in HTML documents");
+            return;
+        }
+        let primary = doc.buffer.cursors().primary();
+        if primary.anchor != primary.active {
+            self.notify("Emmet expands from a single caret");
+            return;
+        }
+        let caret = caret_of(&doc.text, primary.active.line, primary.active.character);
+        let caret_byte = byte_of(&doc.text, caret);
+        let line_start = doc.text[..caret_byte]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let line = &doc.text[line_start..caret_byte];
+        let start_byte = line_start + (line.len() - line.trim_start().len());
+        let abbreviation = doc.text[start_byte..caret_byte].to_string();
+        let Some(expansion) = ascode_syntax::expand(&abbreviation, &indent) else {
+            self.notify("Nothing before the caret looks like an Emmet abbreviation");
+            return;
+        };
+        let start = doc.text[..start_byte].chars().count();
+        self.replace_selections(&[(start, caret)], &expansion);
+        self.after_buffer_edit(active);
+        self.status = format!("Expanded {abbreviation}");
     }
 
     fn indent_unit(&self) -> String {

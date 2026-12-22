@@ -315,6 +315,12 @@ pub fn default_commands() -> Registry {
             Some("Ctrl+/"),
         ),
         (
+            "editor.emmet.expandAbbreviation",
+            "Emmet: Expand Abbreviation",
+            "Editor",
+            None,
+        ),
+        (
             "editor.action.formatDocument",
             "Format Document",
             "Editor",
