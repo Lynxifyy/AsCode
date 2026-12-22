@@ -243,14 +243,28 @@ mod tests {
     fn plain_text_gets_a_final_caret() {
         let expansion = expand("let x = 1;");
         assert_eq!(expansion.text, "let x = 1;");
-        assert_eq!(expansion.tabstops, vec![Tabstop { index: 0, start: 10, end: 10 }]);
+        assert_eq!(
+            expansion.tabstops,
+            vec![Tabstop {
+                index: 0,
+                start: 10,
+                end: 10
+            }]
+        );
     }
 
     #[test]
     fn placeholder_is_selected_on_arrival() {
         let expansion = expand("fn ${1:name}() {\n    $0\n}");
         assert_eq!(expansion.text, "fn name() {\n    \n}");
-        assert_eq!(expansion.tabstops[0], Tabstop { index: 1, start: 3, end: 7 });
+        assert_eq!(
+            expansion.tabstops[0],
+            Tabstop {
+                index: 1,
+                start: 3,
+                end: 7
+            }
+        );
         assert_eq!(expansion.tabstops[1].index, 0);
     }
 
@@ -260,14 +274,28 @@ mod tests {
         let order: Vec<u32> = expansion.tabstops.iter().map(|s| s.index).collect();
         assert_eq!(order, vec![1, 2, 0]);
         assert_eq!(expansion.text, "b a ");
-        assert_eq!(expansion.first(), Tabstop { index: 1, start: 2, end: 3 });
+        assert_eq!(
+            expansion.first(),
+            Tabstop {
+                index: 1,
+                start: 2,
+                end: 3
+            }
+        );
     }
 
     #[test]
     fn choices_insert_the_first_option() {
         let expansion = expand("${1|red,green,blue|}");
         assert_eq!(expansion.text, "red");
-        assert_eq!(expansion.tabstops[0], Tabstop { index: 1, start: 0, end: 3 });
+        assert_eq!(
+            expansion.tabstops[0],
+            Tabstop {
+                index: 1,
+                start: 0,
+                end: 3
+            }
+        );
     }
 
     #[test]

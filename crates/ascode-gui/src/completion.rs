@@ -212,7 +212,11 @@ fn snippets(language: &str) -> &'static [(&'static str, &'static str, &'static s
                 "test — unit test",
                 "#[test]\nfn ${1:name}() {\n    $0\n}",
             ),
-            ("for", "for — loop", "for ${1:item} in ${2:items} {\n    $0\n}"),
+            (
+                "for",
+                "for — loop",
+                "for ${1:item} in ${2:items} {\n    $0\n}",
+            ),
             ("while", "while — loop", "while ${1:condition} {\n    $0\n}"),
             ("if", "if — condition", "if ${1:condition} {\n    $0\n}"),
             (
@@ -223,9 +227,21 @@ fn snippets(language: &str) -> &'static [(&'static str, &'static str, &'static s
             ("impl", "impl — block", "impl ${1:Type} {\n    $0\n}"),
             ("struct", "struct — fields", "struct ${1:Name} {\n    $0\n}"),
             ("enum", "enum — variants", "enum ${1:Name} {\n    $0\n}"),
-            ("println", "println! — line", "println!(\"${1}\", ${2:value});"),
-            ("eprintln", "eprintln! — line", "eprintln!(\"${1}\", ${2:value});"),
-            ("format", "format! — string", "format!(\"${1}\", ${2:value})"),
+            (
+                "println",
+                "println! — line",
+                "println!(\"${1}\", ${2:value});",
+            ),
+            (
+                "eprintln",
+                "eprintln! — line",
+                "eprintln!(\"${1}\", ${2:value});",
+            ),
+            (
+                "format",
+                "format! — string",
+                "format!(\"${1}\", ${2:value})",
+            ),
             (
                 "derive",
                 "derive — attributes",
@@ -273,8 +289,16 @@ fn snippets(language: &str) -> &'static [(&'static str, &'static str, &'static s
             ),
         ],
         "shell" => &[
-            ("if", "if — block", "if [ ${1:condition} ]; then\n    $0\nfi"),
-            ("for", "for — loop", "for ${1:item} in ${2:items}; do\n    $0\ndone"),
+            (
+                "if",
+                "if — block",
+                "if [ ${1:condition} ]; then\n    $0\nfi",
+            ),
+            (
+                "for",
+                "for — loop",
+                "for ${1:item} in ${2:items}; do\n    $0\ndone",
+            ),
             ("func", "function — block", "${1:name}() {\n    $0\n}"),
         ],
         "markdown" => &[
@@ -635,9 +659,6 @@ mod tests {
     fn snippet_insertion_strips_the_marker() {
         let item = Item::new("if", Kind::Snippet).with_insert("if x {\n    $0\n}");
         assert_eq!(item.insertion(), "if x {\n    \n}");
-        assert_eq!(
-            item.tabstops()[0].start,
-            "if x {\n    ".chars().count()
-        );
+        assert_eq!(item.tabstops()[0].start, "if x {\n    ".chars().count());
     }
 }

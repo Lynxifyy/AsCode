@@ -110,25 +110,22 @@ mod tests {
 
     #[test]
     fn an_added_line_is_marked() {
-        let diff = diff(
-            "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,2 @@\n a\n+b\n",
-        );
+        let diff =
+            diff("diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,2 @@\n a\n+b\n");
         assert_eq!(kinds(&diff), vec![(1, LineChange::Added)]);
     }
 
     #[test]
     fn a_replaced_line_is_modified() {
-        let diff = diff(
-            "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n",
-        );
+        let diff =
+            diff("diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n");
         assert_eq!(kinds(&diff), vec![(0, LineChange::Modified)]);
     }
 
     #[test]
     fn a_removed_line_is_drawn_on_the_line_above_the_gap() {
-        let diff = diff(
-            "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,1 @@\n-a\n b\n",
-        );
+        let diff =
+            diff("diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,1 @@\n-a\n b\n");
         assert_eq!(kinds(&diff), vec![(0, LineChange::Deleted)]);
     }
 
@@ -149,9 +146,8 @@ mod tests {
 
     #[test]
     fn a_pure_deletion_at_the_end_marks_the_last_line() {
-        let diff = diff(
-            "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,1 @@\n a\n-b\n",
-        );
+        let diff =
+            diff("diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,1 @@\n a\n-b\n");
         assert_eq!(kinds(&diff), vec![(0, LineChange::Deleted)]);
     }
 

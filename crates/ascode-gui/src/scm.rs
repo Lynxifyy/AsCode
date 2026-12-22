@@ -5,7 +5,9 @@
 
 use std::path::Path;
 
-use ascode_scm::{Branch, ChangeKind, Commit, Diff, FileChange, Repo, Stash, Status};
+use ascode_scm::{
+    Branch, ChangeKind, Commit, Diff, DiffLineKind, FileChange, Hunk, Repo, Stash, Status,
+};
 use eframe::egui;
 
 use crate::chrome::Colors;
@@ -45,6 +47,8 @@ pub struct DiffTab {
     pub title: String,
     pub subtitle: String,
     pub diff: Diff,
+    /// Side-by-side columns instead of one unified column.
+    pub side_by_side: bool,
 }
 
 /// A discard waiting for the user to confirm it.
@@ -693,9 +697,7 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
 }
 
 /// The diff view in the editor area.
-pub fn diff_view(ui: &mut egui::Ui, tab: &DiffTab, colors: &Colors) {
-    let add_bg = egui::Color32::from_rgba_unmultiplied(0x2E, 0xA0, 0x43, 38);
-    let remove_bg = egui::Color32::from_rgba_unmultiplied(0xF1, 0x4C, 0x4C, 34);
+pub fn diff_view(ui: &mut egui::Ui, tab: &mut DiffTab, colors: &Colors) {
     let add_fg = egui::Color32::from_rgb(0x9B, 0xD9, 0xA6);
     let remove_fg = egui::Color32::from_rgb(0xE6, 0x9C, 0x9C);
     ui.horizontal(|ui| {
@@ -710,6 +712,16 @@ pub fn diff_view(ui: &mut egui::Ui, tab: &DiffTab, colors: &Colors) {
                 .size(11.0)
                 .color(colors.muted),
         );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(14.0);
+            let label = if tab.side_by_side { "Inline" } else { "Split" };
+            if ui
+                .add(egui::Button::new(egui::RichText::new(label).size(11.0)))
+                .clicked()
+            {
+                tab.side_by_side = !tab.side_by_side;
+            }
+        });
     });
     ui.add_space(4.0);
     ui.painter().hline(
@@ -766,44 +778,161 @@ pub fn diff_view(ui: &mut egui::Ui, tab: &DiffTab, colors: &Colors) {
                                 .color(colors.link),
                         );
                     });
-                    for line in &hunk.lines {
-                        let (bg, fg, marker) = match line.kind {
-                            ascode_scm::DiffLineKind::Add => (Some(add_bg), add_fg, '+'),
-                            ascode_scm::DiffLineKind::Remove => (Some(remove_bg), remove_fg, '-'),
-                            ascode_scm::DiffLineKind::Context => (None, colors.text, ' '),
-                            ascode_scm::DiffLineKind::Marker => (None, colors.muted, '\\'),
-                        };
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 18.0),
-                            egui::Sense::hover(),
-                        );
-                        if let Some(bg) = bg {
-                            ui.painter().rect_filled(rect, 0.0, bg);
-                        }
-                        let number = line
-                            .new_line
-                            .or(line.old_line)
-                            .map(|n| n.to_string())
-                            .unwrap_or_default();
-                        ui.painter().text(
-                            egui::Pos2::new(rect.left() + 20.0, rect.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            number,
-                            egui::FontId::monospace(10.0),
-                            colors.muted,
-                        );
-                        ui.painter().text(
-                            egui::Pos2::new(rect.left() + 40.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{marker} {}", line.text),
-                            egui::FontId::monospace(12.0),
-                            fg,
-                        );
+                    if tab.side_by_side {
+                        draw_split_hunk(ui, hunk, colors);
+                    } else {
+                        draw_inline_hunk(ui, hunk, colors);
                     }
                 }
             }
             ui.add_space(16.0);
         });
+}
+
+/// One row of a side-by-side hunk: the old line on the left, the new one on
+/// the right. A `None` side is padding, which is how pure additions and
+/// removals keep both columns aligned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideRow {
+    pub left: Option<(u32, String)>,
+    pub right: Option<(u32, String)>,
+}
+
+/// Pair removed and added lines into rows. Consecutive removals and additions
+/// are zipped, so a modified line shows its old text opposite the new one.
+pub fn side_rows(hunk: &Hunk) -> Vec<SideRow> {
+    fn pair(
+        removes: &mut Vec<(u32, String)>,
+        adds: &mut Vec<(u32, String)>,
+        rows: &mut Vec<SideRow>,
+    ) {
+        for index in 0..removes.len().max(adds.len()) {
+            rows.push(SideRow {
+                left: removes.get(index).cloned(),
+                right: adds.get(index).cloned(),
+            });
+        }
+        removes.clear();
+        adds.clear();
+    }
+
+    let mut rows = Vec::new();
+    let mut removes: Vec<(u32, String)> = Vec::new();
+    let mut adds: Vec<(u32, String)> = Vec::new();
+    for line in &hunk.lines {
+        match line.kind {
+            DiffLineKind::Remove => removes.push((line.old_line.unwrap_or(0), line.text.clone())),
+            DiffLineKind::Add => adds.push((line.new_line.unwrap_or(0), line.text.clone())),
+            DiffLineKind::Context => {
+                pair(&mut removes, &mut adds, &mut rows);
+                let old = line.old_line.unwrap_or(0);
+                let new = line.new_line.unwrap_or(old);
+                rows.push(SideRow {
+                    left: Some((old, line.text.clone())),
+                    right: Some((new, line.text.clone())),
+                });
+            }
+            DiffLineKind::Marker => {}
+        }
+    }
+    pair(&mut removes, &mut adds, &mut rows);
+    rows
+}
+
+fn draw_inline_hunk(ui: &mut egui::Ui, hunk: &Hunk, colors: &Colors) {
+    let add_bg = egui::Color32::from_rgba_unmultiplied(0x2E, 0xA0, 0x43, 38);
+    let remove_bg = egui::Color32::from_rgba_unmultiplied(0xF1, 0x4C, 0x4C, 34);
+    let add_fg = egui::Color32::from_rgb(0x9B, 0xD9, 0xA6);
+    let remove_fg = egui::Color32::from_rgb(0xE6, 0x9C, 0x9C);
+    for line in &hunk.lines {
+        let (bg, fg, marker) = match line.kind {
+            DiffLineKind::Add => (Some(add_bg), add_fg, '+'),
+            DiffLineKind::Remove => (Some(remove_bg), remove_fg, '-'),
+            DiffLineKind::Context => (None, colors.text, ' '),
+            DiffLineKind::Marker => (None, colors.muted, '\\'),
+        };
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
+        if let Some(bg) = bg {
+            ui.painter().rect_filled(rect, 0.0, bg);
+        }
+        let number = line
+            .new_line
+            .or(line.old_line)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        ui.painter().text(
+            egui::Pos2::new(rect.left() + 20.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            number,
+            egui::FontId::monospace(10.0),
+            colors.muted,
+        );
+        ui.painter().text(
+            egui::Pos2::new(rect.left() + 40.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!("{marker} {}", line.text),
+            egui::FontId::monospace(12.0),
+            fg,
+        );
+    }
+}
+
+fn draw_split_hunk(ui: &mut egui::Ui, hunk: &Hunk, colors: &Colors) {
+    let add_bg = egui::Color32::from_rgba_unmultiplied(0x2E, 0xA0, 0x43, 38);
+    let remove_bg = egui::Color32::from_rgba_unmultiplied(0xF1, 0x4C, 0x4C, 34);
+    let add_fg = egui::Color32::from_rgb(0x9B, 0xD9, 0xA6);
+    let remove_fg = egui::Color32::from_rgb(0xE6, 0x9C, 0x9C);
+    let width = ui.available_width();
+    let half = ((width - 30.0) / 2.0).max(120.0);
+    for row in side_rows(hunk) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+        let left_rect = egui::Rect::from_min_size(rect.min, egui::vec2(half, rect.height()));
+        let right_rect = egui::Rect::from_min_size(
+            egui::Pos2::new(rect.left() + half + 14.0, rect.top()),
+            egui::vec2(half, rect.height()),
+        );
+        // A single-sided row is an addition or a removal; a pair that differs
+        // is a modification, so each half takes its own tint.
+        let (left_bg, left_fg) = match (&row.left, &row.right) {
+            (Some((_, left)), Some((_, right))) if left == right => (None, colors.text),
+            (Some(_), _) => (Some(remove_bg), remove_fg),
+            (None, _) => (None, colors.muted),
+        };
+        let (right_bg, right_fg) = match (&row.left, &row.right) {
+            (Some((_, left)), Some((_, right))) if left == right => (None, colors.text),
+            (_, Some(_)) => (Some(add_bg), add_fg),
+            (_, None) => (None, colors.muted),
+        };
+        if let Some(bg) = left_bg {
+            ui.painter().rect_filled(left_rect, 0.0, bg);
+        }
+        if let Some(bg) = right_bg {
+            ui.painter().rect_filled(right_rect, 0.0, bg);
+        }
+        for (cell, side, fg) in [
+            (left_rect, &row.left, left_fg),
+            (right_rect, &row.right, right_fg),
+        ] {
+            let Some((number, text)) = side else {
+                continue;
+            };
+            ui.painter().text(
+                egui::Pos2::new(cell.left() + 20.0, cell.center().y),
+                egui::Align2::RIGHT_CENTER,
+                number.to_string(),
+                egui::FontId::monospace(10.0),
+                colors.muted,
+            );
+            ui.painter().text(
+                egui::Pos2::new(cell.left() + 28.0, cell.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::monospace(12.0),
+                fg,
+            );
+        }
+    }
 }
 
 /// Render the diff tab into the editor area, returning nothing.
@@ -840,5 +969,66 @@ pub fn open_diff(
         title,
         subtitle,
         diff,
+        side_by_side: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ascode_scm::DiffLine;
+
+    fn line(kind: DiffLineKind, text: &str, old: Option<u32>, new: Option<u32>) -> DiffLine {
+        DiffLine {
+            kind,
+            text: text.to_string(),
+            old_line: old,
+            new_line: new,
+        }
+    }
+
+    fn hunk(lines: Vec<DiffLine>) -> Hunk {
+        Hunk {
+            old_start: 1,
+            old_lines: 1,
+            new_start: 1,
+            new_lines: 1,
+            header: String::new(),
+            lines,
+        }
+    }
+
+    #[test]
+    fn side_rows_pair_modified_lines_and_keep_context_aligned() {
+        let hunk = hunk(vec![
+            line(DiffLineKind::Context, "a", Some(1), Some(1)),
+            line(DiffLineKind::Remove, "b", Some(2), None),
+            line(DiffLineKind::Add, "B", None, Some(2)),
+            line(DiffLineKind::Remove, "c", Some(3), None),
+            line(DiffLineKind::Add, "d", None, Some(3)),
+            line(DiffLineKind::Add, "e", None, Some(4)),
+        ]);
+        let rows = side_rows(&hunk);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].left, Some((1, "a".to_string())));
+        assert_eq!(rows[0].right, Some((1, "a".to_string())));
+        assert_eq!(rows[1].left, Some((2, "b".to_string())));
+        assert_eq!(rows[1].right, Some((2, "B".to_string())));
+        assert_eq!(rows[2].left, Some((3, "c".to_string())));
+        assert_eq!(rows[2].right, Some((3, "d".to_string())));
+        assert_eq!(rows[3].left, None);
+        assert_eq!(rows[3].right, Some((4, "e".to_string())));
+    }
+
+    #[test]
+    fn a_pure_removal_pads_the_right_column() {
+        let hunk = hunk(vec![
+            line(DiffLineKind::Remove, "a", Some(1), None),
+            line(DiffLineKind::Remove, "b", Some(2), None),
+        ]);
+        let rows = side_rows(&hunk);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.right.is_none()));
+        assert_eq!(rows[1].left, Some((2, "b".to_string())));
+    }
 }

@@ -355,12 +355,7 @@ fn gutter_color(kind: LineChange) -> Color32 {
 }
 
 /// Draw the change bars in the line-number column.
-fn paint_gutter(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    decorations: &[LineDecoration],
-    font_size: f32,
-) {
+fn paint_gutter(ui: &egui::Ui, rect: egui::Rect, decorations: &[LineDecoration], font_size: f32) {
     if decorations.is_empty() {
         return;
     }
@@ -1368,7 +1363,11 @@ impl EditorApp {
 
     /// Watch every workspace folder so changes made outside the editor show up.
     fn watch_workspace(&mut self) {
-        let mut roots: Vec<PathBuf> = self.folders.iter().map(|folder| folder.path.clone()).collect();
+        let mut roots: Vec<PathBuf> = self
+            .folders
+            .iter()
+            .map(|folder| folder.path.clone())
+            .collect();
         if roots.is_empty() && !self.root.as_os_str().is_empty() {
             roots.push(self.root.clone());
         }
@@ -1386,7 +1385,8 @@ impl EditorApp {
                 Ok(watcher) => self.watchers.push(watcher),
                 Err(error) => {
                     failed += 1;
-                    self.status = format!("File watching unavailable for {}: {error}", root.display());
+                    self.status =
+                        format!("File watching unavailable for {}: {error}", root.display());
                 }
             }
         }
@@ -1603,9 +1603,12 @@ impl EditorApp {
         let Some(relative) = repo.relative(&doc.path) else {
             return;
         };
-        let untracked = self.scm.status.unstaged.iter().any(|change| {
-            change.path == relative && change.kind == ChangeKind::Untracked
-        });
+        let untracked = self
+            .scm
+            .status
+            .unstaged
+            .iter()
+            .any(|change| change.path == relative && change.kind == ChangeKind::Untracked);
         let mut decorations = repo.gutter(&relative).unwrap_or_default();
         if decorations.is_empty() && untracked {
             decorations = (0..doc.buffer.line_count())
@@ -5233,7 +5236,7 @@ impl EditorApp {
             .frame(egui::Frame::NONE.fill(colors.editor))
             .show(ctx, |ui| {
                 if self.show_diff {
-                    if let Some(tab) = self.diff_tab.as_ref() {
+                    if let Some(tab) = self.diff_tab.as_mut() {
                         scm::diff_view(ui, tab, &colors);
                         return;
                     }
