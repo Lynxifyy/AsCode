@@ -171,6 +171,16 @@ struct OpenDocument {
     /// Buffer version the language server has seen, so a gap in the change
     /// log can be repaired with a full-text sync instead of desyncing it.
     synced_version: u64,
+    /// Tabstops of an accepted snippet, as char offsets into `text`. Cleared
+    /// when a command edits the buffer or the user leaves snippet mode.
+    snippet: Option<SnippetSession>,
+}
+
+/// Where a snippet can still send the caret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnippetSession {
+    stops: Vec<(usize, usize)>,
+    index: usize,
 }
 
 /// Outcome of comparing a document with its file on disk.
@@ -198,6 +208,7 @@ impl OpenDocument {
             dirty: false,
             language_explicit: false,
             synced_version: 1,
+            snippet: None,
         };
         doc.rehighlight();
         doc
@@ -283,6 +294,26 @@ impl OpenDocument {
         let old_end: usize = old[..old.len() - suffix].iter().map(|c| c.len_utf8()).sum();
         let new_end: usize = new[..new.len() - suffix].iter().map(|c| c.len_utf8()).sum();
         let replacement: String = self.text[start_byte..new_end].to_string();
+        // Snippet tabstops are char offsets; move them with the edit so Tab
+        // keeps reaching the next field after the user types into this one.
+        if let Some(session) = self.snippet.as_mut() {
+            let old_end_chars = old.len() - suffix;
+            let new_end_chars = new.len() - suffix;
+            let map = |pos: usize| -> usize {
+                if pos <= prefix {
+                    pos
+                } else if pos >= old_end_chars {
+                    pos - old_end_chars + new_end_chars
+                } else {
+                    new_end_chars
+                }
+            };
+            for (start, end) in session.stops.iter_mut() {
+                let (moved_start, moved_end) = (map(*start), map(*end));
+                *start = moved_start.min(moved_end);
+                *end = moved_end.max(moved_start);
+            }
+        }
         let start = self.buffer.position_at(start_byte);
         let end = self.buffer.position_at(old_end);
         self.buffer
@@ -1383,6 +1414,7 @@ impl EditorApp {
         doc.buffer = TextBuffer::new(&text);
         doc.text = text;
         doc.dirty = false;
+        doc.snippet = None;
         doc.rehighlight();
         self.tabs.mark_dirty(&doc.uri, false);
         Reload::Reloaded
@@ -1876,6 +1908,7 @@ impl EditorApp {
         if let Some(doc) = self.open.get_mut(doc_index) {
             doc.text = doc.buffer.text();
             doc.dirty = true;
+            doc.snippet = None;
             doc.rehighlight();
             let primary = doc.buffer.cursors().primary();
             let position = primary.active;
@@ -5484,6 +5517,38 @@ impl EditorApp {
             }
         }
 
+        // An accepted snippet owns Tab until its last field: Tab moves to the
+        // next placeholder, Shift+Tab back, Escape leaves snippet mode.
+        if self
+            .open
+            .get(active)
+            .map(|doc| doc.snippet.is_some())
+            .unwrap_or(false)
+        {
+            let mut step: Option<i32> = None;
+            ctx.input_mut(|input| {
+                input.events.retain(|event| match event {
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        step = Some(if modifiers.shift { -1 } else { 1 });
+                        false
+                    }
+                    _ => true,
+                });
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    step = Some(0);
+                }
+            });
+            if let Some(dir) = step {
+                self.snippet_step(dir);
+                return;
+            }
+        }
+
         // With more than one cursor the widget would only type at its own
         // caret, so every keystroke is taken over and applied to all of them.
         let multi = self
@@ -5877,6 +5942,47 @@ impl EditorApp {
         self.after_buffer_edit(active);
     }
 
+    /// Move the caret to the next (or previous) snippet field. `dir == 0`
+    /// leaves snippet mode without moving.
+    fn snippet_step(&mut self, dir: i32) {
+        let active = self.active;
+        let Some(doc) = self.open.get_mut(active) else {
+            return;
+        };
+        let Some(session) = doc.snippet.as_ref() else {
+            return;
+        };
+        let len = session.stops.len();
+        let mut finished = dir == 0;
+        let mut next = session.index;
+        if !finished {
+            let candidate = session.index as i32 + dir;
+            if candidate < 0 {
+                next = session.index;
+            } else if candidate as usize >= len {
+                finished = true;
+                next = len.saturating_sub(1);
+            } else {
+                next = candidate as usize;
+            }
+        }
+        let target = session.stops[next];
+        if finished {
+            doc.snippet = None;
+            self.status = "Snippet finished".into();
+            self.pending_caret = Some(target.1);
+            self.pending_selection = None;
+            self.caret_char = target.1;
+        } else {
+            if let Some(session) = doc.snippet.as_mut() {
+                session.index = next;
+            }
+            self.pending_selection = Some(target);
+            self.pending_caret = None;
+            self.caret_char = target.1;
+        }
+    }
+
     fn apply_completion(&mut self, index: usize) {
         let Some(state) = self.completion.take() else {
             return;
@@ -5888,15 +5994,35 @@ impl EditorApp {
         let Some(doc) = self.open.get_mut(self.active) else {
             return;
         };
-        let (text, at) = completion::apply(&doc.text, caret, &item);
-        doc.text = text;
+        let applied = completion::apply(&doc.text, caret, &item);
+        doc.text = applied.text;
         doc.dirty = true;
         doc.sync_from_editor();
+        // More than one target means the user can Tab through fields; a lone
+        // final caret needs no session.
+        doc.snippet = if applied.tabstops.len() > 1 {
+            Some(SnippetSession {
+                stops: applied.tabstops.clone(),
+                index: 0,
+            })
+        } else {
+            None
+        };
+        let (start, end) = applied
+            .tabstops
+            .first()
+            .copied()
+            .unwrap_or((applied.caret, applied.caret));
         self.needs_job = true;
-        self.pending_caret = Some(at);
-        self.caret_char = at;
+        self.pending_selection = Some((start, end));
+        self.pending_caret = None;
+        self.caret_char = end;
         self.completion_suppressed = true;
-        self.status = format!("Inserted {}", item.label);
+        if doc.snippet.is_some() {
+            self.status = format!("Inserted {} — Tab for the next field", item.label);
+        } else {
+            self.status = format!("Inserted {}", item.label);
+        }
     }
 
     fn refresh_completion(&mut self, ctx: &egui::Context) {

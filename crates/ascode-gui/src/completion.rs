@@ -6,6 +6,8 @@
 //! function of the text and the caret, which keeps it testable without a
 //! window.
 
+use ascode_text::snippet;
+
 /// What a suggestion is, which decides its icon and its sort weight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -95,30 +97,20 @@ impl Item {
         self
     }
 
-    /// The text before `$0`, i.e. what the user actually sees inserted.
-    pub fn insertion_prefix(&self) -> &str {
-        match self.insert.find("$0") {
-            Some(at) => &self.insert[..at],
-            None => &self.insert,
-        }
+    fn expansion(&self) -> snippet::Expansion {
+        snippet::expand(&self.insert)
     }
 
-    /// The text after the caret marker, empty when there is no marker.
-    pub fn insertion_suffix(&self) -> &str {
-        match self.insert.find("$0") {
-            Some(at) => &self.insert[at + 2..],
-            None => "",
-        }
-    }
-
-    /// Caret offset, in chars, from the start of the inserted text.
-    pub fn caret_offset(&self) -> usize {
-        self.insertion_prefix().chars().count()
-    }
-
-    /// The text with the marker removed.
+    /// The snippet body expanded: markers removed and placeholders in place.
+    #[cfg(test)]
     pub fn insertion(&self) -> String {
-        format!("{}{}", self.insertion_prefix(), self.insertion_suffix())
+        self.expansion().text
+    }
+
+    /// Navigation targets, as char offsets into `insertion()`.
+    #[cfg(test)]
+    pub fn tabstops(&self) -> Vec<snippet::Tabstop> {
+        self.expansion().tabstops
     }
 }
 
@@ -207,82 +199,98 @@ pub fn score(candidate: &str, prefix: &str) -> Option<u32> {
 }
 
 /// Snippets per language id, as `(trigger, label, body)`.
+///
+/// Bodies use `${n:placeholder}` for fields the user usually renames and
+/// `${n|a,b|}` for small enumerations, so accepting a snippet selects the
+/// first field instead of dropping the caret at the end.
 fn snippets(language: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     match language {
         "rust" => &[
-            ("fn", "fn — function", "fn name() {\n    $0\n}"),
+            ("fn", "fn — function", "fn ${1:name}(${2}) {\n    $0\n}"),
             (
                 "test",
                 "test — unit test",
-                "#[test]\nfn name() {\n    $0\n}",
+                "#[test]\nfn ${1:name}() {\n    $0\n}",
             ),
-            ("for", "for — loop", "for item in items {\n    $0\n}"),
-            ("while", "while — loop", "while condition {\n    $0\n}"),
-            ("if", "if — condition", "if condition {\n    $0\n}"),
-            ("match", "match — arms", "match value {\n    _ => $0,\n}"),
-            ("impl", "impl — block", "impl Type {\n    $0\n}"),
-            ("struct", "struct — fields", "struct Name {\n    $0\n}"),
-            ("enum", "enum — variants", "enum Name {\n    $0\n}"),
-            ("println", "println! — line", "println!(\"{}\", $0);"),
-            ("eprintln", "eprintln! — line", "eprintln!(\"{}\", $0);"),
-            ("format", "format! — string", "format!(\"{}\", $0)"),
-            ("derive", "derive — attributes", "#[derive(Debug, Clone)]$0"),
-            ("vec", "vec! — macro", "vec![$0]"),
+            ("for", "for — loop", "for ${1:item} in ${2:items} {\n    $0\n}"),
+            ("while", "while — loop", "while ${1:condition} {\n    $0\n}"),
+            ("if", "if — condition", "if ${1:condition} {\n    $0\n}"),
+            (
+                "match",
+                "match — arms",
+                "match ${1:value} {\n    ${2:_} => $0,\n}",
+            ),
+            ("impl", "impl — block", "impl ${1:Type} {\n    $0\n}"),
+            ("struct", "struct — fields", "struct ${1:Name} {\n    $0\n}"),
+            ("enum", "enum — variants", "enum ${1:Name} {\n    $0\n}"),
+            ("println", "println! — line", "println!(\"${1}\", ${2:value});"),
+            ("eprintln", "eprintln! — line", "eprintln!(\"${1}\", ${2:value});"),
+            ("format", "format! — string", "format!(\"${1}\", ${2:value})"),
+            (
+                "derive",
+                "derive — attributes",
+                "#[derive(${1:Debug, Clone})]$0",
+            ),
+            ("vec", "vec! — macro", "vec![${1}]"),
         ],
         "typescript" | "javascript" => &[
             (
                 "function",
                 "function — block",
-                "function name() {\n    $0\n}",
+                "function ${1:name}(${2}) {\n    $0\n}",
             ),
-            ("const", "const — binding", "const name = $0;"),
-            ("let", "let — binding", "let name = $0;"),
+            ("const", "const — binding", "const ${1:name} = ${2:value};"),
+            ("let", "let — binding", "let ${1:name} = ${2:value};"),
             (
                 "arrow",
                 "arrow — function",
-                "const name = () => {\n    $0\n};",
+                "const ${1:name} = (${2}) => {\n    $0\n};",
             ),
-            ("if", "if — condition", "if (condition) {\n    $0\n}"),
+            ("if", "if — condition", "if (${1:condition}) {\n    $0\n}"),
             (
                 "for",
                 "for — loop",
-                "for (const item of items) {\n    $0\n}",
+                "for (const ${1:item} of ${2:items}) {\n    $0\n}",
             ),
             (
                 "import",
                 "import — module",
-                "import { $0 } from \"module\";",
+                "import { ${1} } from \"${2:module}\";",
             ),
-            ("log", "console.log", "console.log($0);"),
+            ("log", "console.log", "console.log(${1});"),
         ],
         "python" => &[
-            ("def", "def — function", "def name():\n    $0"),
-            ("class", "class — block", "class Name:\n    $0"),
-            ("if", "if — condition", "if condition:\n    $0"),
-            ("for", "for — loop", "for item in items:\n    $0"),
-            ("while", "while — loop", "while condition:\n    $0"),
-            ("print", "print — call", "print($0)"),
+            ("def", "def — function", "def ${1:name}(${2}):\n    $0"),
+            ("class", "class — block", "class ${1:Name}:\n    $0"),
+            ("if", "if — condition", "if ${1:condition}:\n    $0"),
+            ("for", "for — loop", "for ${1:item} in ${2:items}:\n    $0"),
+            ("while", "while — loop", "while ${1:condition}:\n    $0"),
+            ("print", "print — call", "print(${1})"),
             (
                 "try",
                 "try — block",
-                "try:\n    $0\nexcept Exception as error:\n    raise",
+                "try:\n    $0\nexcept Exception as ${1:error}:\n    raise",
             ),
         ],
         "shell" => &[
-            ("if", "if — block", "if [ condition ]; then\n    $0\nfi"),
-            ("for", "for — loop", "for item in items; do\n    $0\ndone"),
-            ("func", "function — block", "name() {\n    $0\n}"),
+            ("if", "if — block", "if [ ${1:condition} ]; then\n    $0\nfi"),
+            ("for", "for — loop", "for ${1:item} in ${2:items}; do\n    $0\ndone"),
+            ("func", "function — block", "${1:name}() {\n    $0\n}"),
         ],
         "markdown" => &[
-            ("h1", "heading — level 1", "# $0"),
-            ("h2", "heading — level 2", "## $0"),
-            ("link", "link", "[text]($0)"),
-            ("image", "image", "![alt]($0)"),
-            ("code", "code fence", "```\n$0\n```"),
-            ("table", "table", "| a | b |\n| - | - |\n| $0 |  |"),
-            ("todo", "task list", "- [ ] $0"),
+            ("h1", "heading — level 1", "# ${1:title}$0"),
+            ("h2", "heading — level 2", "## ${1:title}$0"),
+            ("link", "link", "[${1:text}](${2:url})$0"),
+            ("image", "image", "![${1:alt}](${2:src})$0"),
+            ("code", "code fence", "```${1:language}\n$0\n```"),
+            (
+                "table",
+                "table",
+                "| ${1:a} | ${2:b} |\n| - | - |\n| $0 |  |",
+            ),
+            ("todo", "task list", "- [ ] ${1:task}$0"),
         ],
-        "json" => &[("\"\"", "key — pair", "\"key\": $0")],
+        "json" => &[("\"\"", "key — pair", "\"${1:key}\": $0")],
         _ => &[],
     }
 }
@@ -457,17 +465,38 @@ pub fn suggest(
         .collect()
 }
 
+/// What inserting a suggestion did to the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub text: String,
+    /// Caret position, in chars, after the insertion.
+    pub caret: usize,
+    /// Tabstop ranges, in chars, into `text`; empty for plain text.
+    pub tabstops: Vec<(usize, usize)>,
+}
+
 /// Replace the word ending at `caret` with `item`'s insertion text.
 ///
-/// Returns the new text and the caret position after the edit, both in chars.
-pub fn apply(text: &str, caret: usize, item: &Item) -> (String, usize) {
+/// Returns the new text and where every tabstop landed, both in chars.
+pub fn apply(text: &str, caret: usize, item: &Item) -> Applied {
     let (start, _) = prefix_at(text, caret);
     let chars: Vec<char> = text.chars().collect();
+    let expansion = item.expansion();
+    let before = start;
     let mut out: String = chars[..start].iter().collect();
-    let before = out.chars().count();
-    out.push_str(&item.insertion());
+    out.push_str(&expansion.text);
     out.extend(chars[caret.min(chars.len())..].iter());
-    (out, before + item.caret_offset())
+    let tabstops: Vec<(usize, usize)> = expansion
+        .tabstops
+        .iter()
+        .map(|stop| (before + stop.start, before + stop.end))
+        .collect();
+    let first = expansion.first();
+    Applied {
+        text: out,
+        caret: before + first.end,
+        tabstops,
+    }
 }
 
 #[cfg(test)]
@@ -550,8 +579,8 @@ mod tests {
     fn snippets_carry_a_caret_marker() {
         let items = rust_suggest("f", 1);
         let snippet = items.iter().find(|i| i.kind == Kind::Snippet).unwrap();
-        assert!(!snippet.insertion_prefix().is_empty());
-        assert!(snippet.insert.chars().count() >= snippet.caret_offset());
+        assert!(!snippet.insertion().is_empty());
+        assert!(!snippet.tabstops().is_empty());
     }
 
     #[test]
@@ -559,13 +588,27 @@ mod tests {
         let (text, caret) = ("fn main() {\n    for\n}", 19);
         let item =
             Item::new("for — loop", Kind::Snippet).with_insert("for item in items {\n    $0\n}");
-        let (new, at) = apply(text, caret, &item);
+        let applied = apply(text, caret, &item);
+        let new = applied.text;
+        let at = applied.caret;
         assert_eq!(new, "fn main() {\n    for item in items {\n    \n}\n}");
         let chars: Vec<char> = new.chars().collect();
         // Caret lands on the blank body line, not after the whole snippet.
         assert_eq!(chars[at - 1], ' ');
         assert_eq!(chars[at], '\n');
         assert!(new.contains("for item in items"));
+        // A plain `$0` snippet has a single target.
+        assert_eq!(applied.tabstops.len(), 1);
+    }
+
+    #[test]
+    fn a_placeholder_becomes_the_first_selection() {
+        let item = Item::new("fn", Kind::Snippet).with_insert("fn ${1:name}(${2}) {\n    $0\n}");
+        let applied = apply("", 0, &item);
+        assert_eq!(applied.text, "fn name() {\n    \n}");
+        // Targets: the name, the empty parameter list, then the body.
+        assert_eq!(applied.tabstops, vec![(3, 7), (8, 8), (16, 16)]);
+        assert_eq!(applied.caret, 7);
     }
 
     #[test]
@@ -592,6 +635,9 @@ mod tests {
     fn snippet_insertion_strips_the_marker() {
         let item = Item::new("if", Kind::Snippet).with_insert("if x {\n    $0\n}");
         assert_eq!(item.insertion(), "if x {\n    \n}");
-        assert_eq!(item.caret_offset(), "if x {\n    ".chars().count());
+        assert_eq!(
+            item.tabstops()[0].start,
+            "if x {\n    ".chars().count()
+        );
     }
 }

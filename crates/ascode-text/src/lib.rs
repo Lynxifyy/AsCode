@@ -10,12 +10,14 @@ mod edit;
 pub mod ops;
 mod rope;
 mod selection;
+pub mod snippet;
 mod undo;
 
 pub use buffer::{ChangeEvent, Eol, TextBuffer};
 pub use edit::{AppliedEdit, TextEdit};
 pub use rope::Rope;
 pub use selection::{CursorSet, Selection};
+pub use snippet::{Expansion, Tabstop};
 pub use undo::{Transaction, UndoStack};
 
 /// Zero-based line/column position. `character` is measured in UTF-16 code units.
