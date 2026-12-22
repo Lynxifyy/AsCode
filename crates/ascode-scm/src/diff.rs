@@ -68,6 +68,57 @@ impl FileDiff {
             .filter(|l| l.kind == DiffLineKind::Remove)
             .count() as u32
     }
+
+    /// A unified patch for the selected hunks, shaped for `git apply`.
+    ///
+    /// Hunks keep their absolute line numbers, so any subset applies on its
+    /// own; `git apply --recount` tolerates the counts as long as that holds.
+    pub fn patch(&self, hunks: &[usize]) -> String {
+        let side = |path: &str, prefix: &str| {
+            if path.is_empty() || path == "/dev/null" {
+                "/dev/null".to_string()
+            } else {
+                format!("{prefix}/{path}")
+            }
+        };
+        let mut patch = format!(
+            "--- {}\n+++ {}\n",
+            side(&self.old_path, "a"),
+            side(&self.new_path, "b")
+        );
+        for &index in hunks {
+            let Some(hunk) = self.hunks.get(index) else {
+                continue;
+            };
+            if hunk.header.is_empty() {
+                patch.push_str(&hunk.summary());
+            } else {
+                patch.push_str(&hunk.header);
+            }
+            patch.push('\n');
+            for line in &hunk.lines {
+                match line.kind {
+                    DiffLineKind::Marker => {
+                        patch.push_str(&line.text);
+                    }
+                    DiffLineKind::Add => {
+                        patch.push('+');
+                        patch.push_str(&line.text);
+                    }
+                    DiffLineKind::Remove => {
+                        patch.push('-');
+                        patch.push_str(&line.text);
+                    }
+                    DiffLineKind::Context => {
+                        patch.push(' ');
+                        patch.push_str(&line.text);
+                    }
+                }
+                patch.push('\n');
+            }
+        }
+        patch
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

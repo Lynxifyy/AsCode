@@ -2980,6 +2980,35 @@ impl EditorApp {
                 repo.stash_pop(index).map_err(|e| e.to_string())?;
                 Ok("Restored stash".into())
             }
+            scm::Action::StageHunk { path, hunk } => {
+                let tab = self.diff_tab.as_ref().ok_or("no diff is open")?;
+                let reverse = tab.staged;
+                let rev = tab.rev.clone();
+                let file = tab
+                    .diff
+                    .files
+                    .iter()
+                    .find(|file| file.display_path() == path)
+                    .cloned()
+                    .ok_or_else(|| format!("{path} is not in this diff"))?;
+                repo.apply_hunks(&file, &[hunk], reverse)
+                    .map_err(|error| error.to_string())?;
+                let reopened = scm::open_diff(Some(&repo), Some(&path), reverse, rev.as_deref())?;
+                self.diff_tab = Some(reopened);
+                self.show_diff = true;
+                if let Some(index) = self
+                    .open
+                    .iter()
+                    .position(|doc| doc.path == self.root.join(&path))
+                {
+                    self.refresh_gutter(index);
+                }
+                Ok(if reverse {
+                    "Unstaged hunk".to_string()
+                } else {
+                    "Staged hunk".to_string()
+                })
+            }
             scm::Action::ShowDiff { path, staged } => {
                 let tab = scm::open_diff(Some(&repo), Some(&path), staged, None)?;
                 self.diff_tab = Some(tab);
@@ -5313,12 +5342,13 @@ impl EditorApp {
 
     fn editor(&mut self, ctx: &egui::Context) {
         let colors = self.colors;
+        let mut diff_action = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(colors.editor))
             .show(ctx, |ui| {
                 if self.show_diff {
                     if let Some(tab) = self.diff_tab.as_mut() {
-                        scm::diff_view(ui, tab, &colors);
+                        diff_action = scm::diff_view(ui, tab, &colors);
                         return;
                     }
                     self.show_diff = false;
@@ -5422,6 +5452,9 @@ impl EditorApp {
                 }
             });
         self.completion_popup(ctx);
+        if let Some(action) = diff_action {
+            self.apply_scm_action(action);
+        }
     }
 
     /// One editor pane: gutter, text and the caret decorations.

@@ -22,8 +22,9 @@ pub use gutter::{LineChange, LineDecoration};
 pub use status::{ChangeKind, FileChange, Status};
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 #[derive(Debug)]
@@ -351,6 +352,49 @@ impl Repo {
         }
         let text = self.git(&args)?;
         Ok(diff::parse(&text))
+    }
+
+    /// Apply one or more hunks of `file` to the index, or with `reverse`
+    /// remove them from the index again (unstage).
+    ///
+    /// The patch is rebuilt from the parsed diff, so only the chosen hunks
+    /// move and the working tree is untouched.
+    pub fn apply_hunks(
+        &self,
+        file: &FileDiff,
+        hunks: &[usize],
+        reverse: bool,
+    ) -> Result<(), GitError> {
+        if !git_binary() {
+            return Err(GitError::Unsupported("Staging a single hunk"));
+        }
+        if hunks.is_empty() {
+            return Ok(());
+        }
+        let patch = file.patch(hunks);
+        let mut args = vec!["apply", "--cached", "--recount", "--whitespace=nowarn"];
+        if reverse {
+            args.push("--reverse");
+        }
+        args.push("-");
+        let mut child = self
+            .command(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            stdin.write_all(patch.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(GitError::Failed {
+                command: format!("git {}", args.join(" ")),
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Line decorations for the editor gutter. Unstaged edits are compared

@@ -20,6 +20,7 @@ from `cargo xtask parity`.
 | Indent guides, bracket-pair highlight | done | `ascode-text::brackets`, `ascode-gui` |
 | Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
 | Inline and side-by-side diff views | done | `ascode-gui::scm` |
+| Hunk-level stage / unstage | done | `ascode-scm::apply_hunks`, `ascode-gui::scm` |
 | Minimap, decorations, hit-testing | partial (models) | `ascode-ui` |
 
 ## Workbench

@@ -30,6 +30,11 @@ pub enum Action {
         staged: bool,
     },
     ShowCommit(String),
+    /// Move one hunk into the index (`reverse` puts it back in the tree).
+    StageHunk {
+        path: String,
+        hunk: usize,
+    },
     OpenFile(String),
     Push,
     Pull,
@@ -49,6 +54,10 @@ pub struct DiffTab {
     pub diff: Diff,
     /// Side-by-side columns instead of one unified column.
     pub side_by_side: bool,
+    /// The diff is index versus `HEAD`, so its hunks can be unstaged.
+    pub staged: bool,
+    /// Set for a commit diff, where hunks are read-only.
+    pub rev: Option<String>,
 }
 
 /// A discard waiting for the user to confirm it.
@@ -697,7 +706,8 @@ pub fn view(ui: &mut egui::Ui, state: &mut ScmState, colors: &Colors) -> Option<
 }
 
 /// The diff view in the editor area.
-pub fn diff_view(ui: &mut egui::Ui, tab: &mut DiffTab, colors: &Colors) {
+pub fn diff_view(ui: &mut egui::Ui, tab: &mut DiffTab, colors: &Colors) -> Option<Action> {
+    let mut action = None;
     let add_fg = egui::Color32::from_rgb(0x9B, 0xD9, 0xA6);
     let remove_fg = egui::Color32::from_rgb(0xE6, 0x9C, 0x9C);
     ui.horizontal(|ui| {
@@ -738,7 +748,7 @@ pub fn diff_view(ui: &mut egui::Ui, tab: &mut DiffTab, colors: &Colors) {
                     .color(colors.muted),
             );
         });
-        return;
+        return action;
     }
     egui::ScrollArea::both()
         .auto_shrink([false, false])
@@ -768,7 +778,7 @@ pub fn diff_view(ui: &mut egui::Ui, tab: &mut DiffTab, colors: &Colors) {
                         );
                     }
                 });
-                for hunk in &file.hunks {
+                for (hunk_index, hunk) in file.hunks.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
                         ui.label(
@@ -777,6 +787,31 @@ pub fn diff_view(ui: &mut egui::Ui, tab: &mut DiffTab, colors: &Colors) {
                                 .monospace()
                                 .color(colors.link),
                         );
+                        if tab.rev.is_none() {
+                            let path = file.display_path().to_string();
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(14.0);
+                                    let label = if tab.staged {
+                                        "Unstage hunk"
+                                    } else {
+                                        "Stage hunk"
+                                    };
+                                    if ui
+                                        .add(egui::Button::new(
+                                            egui::RichText::new(label).size(10.0),
+                                        ))
+                                        .clicked()
+                                    {
+                                        action = Some(Action::StageHunk {
+                                            path: path.clone(),
+                                            hunk: hunk_index,
+                                        });
+                                    }
+                                },
+                            );
+                        }
                     });
                     if tab.side_by_side {
                         draw_split_hunk(ui, hunk, colors);
@@ -787,6 +822,7 @@ pub fn diff_view(ui: &mut egui::Ui, tab: &mut DiffTab, colors: &Colors) {
             }
             ui.add_space(16.0);
         });
+    action
 }
 
 /// One row of a side-by-side hunk: the old line on the left, the new one on
@@ -970,6 +1006,8 @@ pub fn open_diff(
         subtitle,
         diff,
         side_by_side: false,
+        staged: rev.is_none() && staged,
+        rev: rev.map(str::to_string),
     })
 }
 

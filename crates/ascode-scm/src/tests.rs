@@ -825,3 +825,82 @@ mod native_backend {
         );
     }
 }
+
+#[test]
+fn staging_one_hunk_leaves_the_other_in_the_working_tree() {
+    let fixture = Fixture::new("hunk-stage");
+    let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    fixture.write("a.txt", &base);
+    fixture.git(&["add", "a.txt"]);
+    fixture.git(&["commit", "-qm", "base"]);
+
+    let mut edited: Vec<String> = base.lines().map(str::to_string).collect();
+    edited[1] = "line 2 changed".to_string();
+    edited[27] = "line 28 changed".to_string();
+    fixture.write("a.txt", &format!("{}\n", edited.join("\n")));
+
+    let diff = fixture.repo.diff(Some("a.txt"), false).expect("diff");
+    assert_eq!(diff.files[0].hunks.len(), 2, "{:?}", diff.files[0]);
+    fixture
+        .repo
+        .apply_hunks(&diff.files[0], &[0], false)
+        .expect("stage first hunk");
+
+    let staged = fixture.repo.diff(Some("a.txt"), true).expect("staged");
+    let unstaged = fixture.repo.diff(Some("a.txt"), false).expect("unstaged");
+    assert_eq!(staged.added(), 1);
+    assert_eq!(unstaged.added(), 1);
+    assert!(staged.files[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .any(|l| l.text.contains("line 2 changed")));
+    assert!(unstaged.files[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .any(|l| l.text.contains("line 28 changed")));
+}
+
+#[test]
+fn unstaging_one_hunk_returns_it_to_the_working_tree() {
+    let fixture = Fixture::new("hunk-unstage");
+    let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    fixture.write("a.txt", &base);
+    fixture.git(&["add", "a.txt"]);
+    fixture.git(&["commit", "-qm", "base"]);
+
+    let mut edited: Vec<String> = base.lines().map(str::to_string).collect();
+    edited[1] = "line 2 changed".to_string();
+    edited[27] = "line 28 changed".to_string();
+    fixture.write("a.txt", &format!("{}\n", edited.join("\n")));
+
+    let diff = fixture.repo.diff(Some("a.txt"), false).expect("diff");
+    let all: Vec<usize> = (0..diff.files[0].hunks.len()).collect();
+    fixture
+        .repo
+        .apply_hunks(&diff.files[0], &all, false)
+        .expect("stage both hunks");
+    assert!(fixture
+        .repo
+        .diff(Some("a.txt"), false)
+        .expect("clean tree")
+        .is_empty());
+
+    let staged = fixture.repo.diff(Some("a.txt"), true).expect("staged");
+    assert_eq!(staged.files[0].hunks.len(), 2);
+    fixture
+        .repo
+        .apply_hunks(&staged.files[0], &[0], true)
+        .expect("unstage first hunk");
+
+    let staged = fixture.repo.diff(Some("a.txt"), true).expect("staged");
+    let work = fixture.repo.diff(Some("a.txt"), false).expect("worktree");
+    assert_eq!(staged.added(), 1);
+    assert_eq!(work.added(), 1);
+    assert!(work.files[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .any(|l| l.text.contains("line 2 changed")));
+}
