@@ -390,6 +390,87 @@ fn paint_overview(
     }
 }
 
+/// One faint vertical line per indent level. They are painted after the text,
+/// so they sit at low alpha over the glyphs instead of behind them.
+fn paint_indent_guides(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    font_size: f32,
+    tab_width: usize,
+    color: Color32,
+) {
+    if tab_width == 0 {
+        return;
+    }
+    let font = FontId::monospace(font_size);
+    let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' '));
+    if char_width <= 0.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+    let stroke = egui::Stroke::new(1.0_f32, color);
+    let mut offset = 0usize;
+    for line in output.galley.job.text.split('\n') {
+        let mut columns = 0usize;
+        for ch in line.chars() {
+            match ch {
+                ' ' => columns += 1,
+                '\t' => columns += tab_width - (columns % tab_width),
+                _ => break,
+            }
+        }
+        let levels = columns / tab_width;
+        if levels > 0 {
+            let caret = output
+                .galley
+                .pos_from_cursor(egui::text::CCursor::new(offset))
+                .translate(output.galley_pos.to_vec2());
+            if caret.bottom() >= output.text_clip_rect.top()
+                && caret.top() <= output.text_clip_rect.bottom()
+            {
+                for level in 1..=levels {
+                    let x = output.galley_pos.x + (level * tab_width) as f32 * char_width;
+                    painter.vline(x, caret.y_range(), stroke);
+                }
+            }
+        }
+        offset += line.chars().count() + 1;
+    }
+}
+
+/// Outline the bracket beside the caret and the bracket it matches.
+fn paint_bracket_match(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    font_size: f32,
+    accent: Color32,
+) {
+    let Some(range) = output.cursor_range else {
+        return;
+    };
+    let Some(pair) = ascode_text::matching(&output.galley.job.text, range.primary.index) else {
+        return;
+    };
+    let font = FontId::monospace(font_size);
+    let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' ')).max(4.0);
+    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45);
+    for index in [pair.open, pair.close] {
+        let caret = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(index))
+            .translate(output.galley_pos.to_vec2());
+        let cell = egui::Rect::from_min_size(caret.min, egui::vec2(char_width, caret.height()));
+        painter.rect_filled(cell, 1.0, fill);
+        painter.rect_stroke(
+            cell,
+            1.0,
+            egui::Stroke::new(1.0_f32, accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 /// Android bug reports need the GPU and API level: the workbench renders
 /// through the device driver, and that is where a black window comes from.
 #[cfg(target_os = "android")]
@@ -2081,7 +2162,7 @@ impl EditorApp {
 
     fn indent_unit(&self) -> String {
         if self.settings.insert_spaces() {
-            " ".repeat(self.settings.tab_size().max(1) as usize)
+            " ".repeat(self.settings.tab_size().max(1))
         } else {
             "\t".to_string()
         }
@@ -5370,6 +5451,14 @@ impl EditorApp {
             self.remove_secondary_cursors();
         }
         let doc = self.open.get_mut(index)?;
+        let tab_width = self.settings.tab_size();
+        let word_wrap = self.word_wrap;
+        let guide_color = egui::Color32::from_rgba_unmultiplied(
+            self.colors.border.r(),
+            self.colors.border.g(),
+            self.colors.border.b(),
+            70,
+        );
         if needs_job {
             doc.rehighlight();
             let wrap = if self.word_wrap {
@@ -5411,7 +5500,7 @@ impl EditorApp {
                             .selectable(false),
                         );
                         paint_gutter(ui, numbers_response.rect, &decorations, font_size);
-                        egui::TextEdit::multiline(text)
+                        let output = egui::TextEdit::multiline(text)
                             .id(id)
                             .font(egui::FontId::monospace(font_size))
                             .desired_width(f32::INFINITY)
@@ -5419,7 +5508,16 @@ impl EditorApp {
                             .min_size(egui::vec2(0.0, height))
                             .lock_focus(true)
                             .layouter(&mut layouter)
-                            .show(ui)
+                            .show(ui);
+                        // Wrapped rows do not map one-to-one to lines, so the
+                        // guides are only painted with wrapping off.
+                        if !word_wrap {
+                            paint_indent_guides(ui, &output, font_size, tab_width, guide_color);
+                        }
+                        if active {
+                            paint_bracket_match(ui, &output, font_size, accent);
+                        }
+                        output
                     })
                     .inner;
                 if reveal {

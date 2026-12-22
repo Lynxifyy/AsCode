@@ -7,9 +7,9 @@ code-volume table, this file keeps the plan.
 
 | Measure | Value |
 |---|---:|
-| Rust in `crates/` | 36,451 lines |
+| Rust in `crates/` | 42,342 lines |
 | Upstream `src/vs` + `extensions` | ~5.39M lines |
-| Mapped parity (`cargo xtask parity`) | 35,323 vs 4.36M = **0.81%** |
+| Mapped parity (`cargo xtask parity`) | 41,122 vs 4.36M = **0.94%** |
 
 `cargo xtask parity` used to map only `base`/`editor`/`platform`/`workbench`
 crates, missing `ascode-gui`, `ascode-scm` and `ascode-auth` - two thirds of the
@@ -56,6 +56,20 @@ rebuilds the document from the ranges it receives, and an ignored test that
 drives a real `rust-analyzer` (fix an error, then add one, and watch the store
 follow).
 
+**S3 - snippets, gutter and split diff (2026-12-22).** Item 12's snippet half
+landed: `ascode-text::snippet` parses `$n`, `${n:placeholder}`, `${n|a,b|}`
+and the `\$ \{ \}` escapes, expands to text plus tabstops, and the completion
+popup installs a snippet session that `Tab`/`Shift+Tab` walk while it is live.
+Item 9's read-only half landed: `ascode-scm::gutter` projects diff hunks onto
+new-side markers (`added`/`modified`/`deleted`), the editor paints them in the
+number column and in an overview ruler with a debounced refresh (600 ms after
+the last edit, immediately on open and save), and the diff tab gained a Split
+toggle that pairs removals and additions into aligned side-by-side rows. Item
+17 was hardened: one watcher per workspace folder instead of only the first,
+atomic-save temp files are ignored, and a save from this process no longer
+triggers its own reload and tree rescan. Folding is still open: it needs the
+row model item 11 describes, not a `TextEdit` workaround.
+
 ## How difficulty is scored
 
 Difficulty = new-subsystem depth x cross-crate churn x integration risk, not
@@ -89,15 +103,15 @@ not build in this order.
 | 6 | Notebooks (`.ipynb`, kernels, outputs) | 5-7 wk | 4, P4 | A second document type with cell-level undo and scroll virtualization |
 | 7 | Split editor groups / layout engine | 4-6 wk | P1 | egui is immediate mode: panes, drag-to-split and pinned/preview tabs need a persistent layout model |
 | 8 | VT100/xterm terminal emulator + multi-terminal UX | 4-6 wk | P5 | **Delivered in S1**: grid, SGR/256/truecolor, alt screen, scroll regions, reflow on resize, tabs |
-| 9 | Diff/merge editor + git gutter + hunk staging | 4-5 wk | P3, P5 | Aligning two buffers into rows, inline intraline diff, 3-way merge state machine |
+| 9 | Diff/merge editor + git gutter + hunk staging | 4-5 wk | P3, P5 | Aligning two buffers into rows, inline intraline diff, 3-way merge state machine. **Gutter + inline/split diff landed in S3; hunk staging and 3-way merge remain** |
 | 10 | LSP depth: workspace symbols, folding/selection ranges, call+type hierarchy, document links, semantic tokens | 3-4 wk | P3, P5 | Incremental `didChange` and pull diagnostics landed; the rest still needs request plumbing per feature |
-| 11 | Editor depth: folding, sticky scroll, indent guides, bracket colorization + guides, linked editing | 3 wk | P5 | Folding in a single `TextEdit` means owning the row model instead of deferring to egui |
-| 12 | Snippets, Emmet, auto-closing/surround pairs, smart select, box selection, ghost-text completions | 3 wk | P3, 11 | A snippet parser with tabstops/transforms, and an inline-text layer egui does not provide |
+| 11 | Editor depth: folding, sticky scroll, indent guides, bracket colorization + guides, linked editing | 3 wk | P5 | Folding in a single `TextEdit` means owning the row model instead of deferring to egui. **Indent guides and bracket-pair highlight landed in S3** |
+| 12 | Snippets, Emmet, auto-closing/surround pairs, smart select, box selection, ghost-text completions | 3 wk | P3, 11 | A snippet parser with tabstops/transforms, and an inline-text layer egui does not provide. **Snippets landed in S3; the rest remains** |
 | 13 | Settings/theming: TextMate theme loader, file+product icon themes, JSON-schema `settings.json` with completion and hover | 2-3 wk | P2 | Turning arbitrary theme JSON into the small color set the workbench uses without a CSS layer |
 | 14 | Search: ripgrep-class regex, replace preview/diff, search editor | 2-3 wk | P4 | Streaming results from a parallel walker while the query keeps changing |
 | 15 | Views: Timeline, Output channel selector, `tasks.json` runner with problem matchers, Problems grouping/filtering | 2-3 wk | P4 | Problem matchers are user-supplied regex contracts; Output needs per-service log routing |
 | 16 | Rich surfaces: minimap render, CodeLens, inlay hints UI, color pickers, peek definition/references widgets | 2 wk | 10, 11 | Peek and inlay hints both perturb text layout, which fights a plain `TextEdit` |
-| 17 | OS file watching (`notify`) and reconciliation | 1-2 wk | P4 | Debouncing, editor conflict handling, ignore rules that match the explorer |
+| 17 | OS file watching (`notify`) and reconciliation | 1-2 wk | P4 | Debouncing, editor conflict handling, ignore rules that match the explorer. **Delivered in S0/S3** |
 | 18 | Encodings beyond UTF-8/UTF-16 and large-file mode safeguards | 1-2 wk | P3 | Decode/encode round-tripping, million-line viewport tuning |
 | 19 | Profiles, Settings Sync, Workspace Trust | 1-2 wk | P4 | Trust gates must be enforced at every command, not only in menus |
 | 20 | Accessibility hardening: AccessKit wiring, high-contrast themes, keyboard-only audit | 1-2 wk + ongoing | - | egui's accessibility tree is thinner than ARIA; needs per-widget roles and announcements |
@@ -114,8 +128,8 @@ pays immediately.
 |---|---|---|
 | S0 (2-3 wk) | P2, P3, P4, P5, 17 | Enablers + file watching: the first user-visible win, and the plumbing everything else needs |
 | S1 (3-4 wk) | 8 - **delivered** | VT100/xterm grid, truecolor, alt screen, reflow, terminal tabs. The single biggest daily-use gap |
-| S2 (3-4 wk) | 10, 9 | Incremental sync + pull diagnostics - **landed**; then git gutter + diff view + hunk staging on the same change plumbing |
-| S3 (3 wk) | 11, 12 | Folding and snippets; folding ranges arrive with item 10 |
+| S2 (3-4 wk) | 10, 9 | Incremental sync + pull diagnostics **landed**; git gutter + inline/split diff **landed in S3**; hunk staging remains |
+| S3 (3 wk) | 11, 12 | Snippets **landed**; folding, Emmet, smart select and ghost text remain |
 | S4 (3-4 wk) | 14, 15, 16 | Cheap breadth: search, output/tasks/problems, minimap/CodeLens |
 | S5 (3 wk) | P1 | Crate split once the editor file has grown again; do it before the XL items, not after |
 | S6+ (quarters) | 1 -> 2, then 3, 5, 4, 6, 7 | Ecosystem and platform: the multi-month tracks, sequenced by what unlocks the most extensions per month |

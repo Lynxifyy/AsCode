@@ -5,6 +5,7 @@
 //! `character` counts **UTF-16 code units**, so emoji and astral-plane
 //! characters occupy two columns.
 
+mod brackets;
 mod buffer;
 mod edit;
 pub mod ops;
@@ -13,6 +14,7 @@ mod selection;
 pub mod snippet;
 mod undo;
 
+pub use brackets::{matching, BracketPair};
 pub use buffer::{ChangeEvent, Eol, TextBuffer};
 pub use edit::{AppliedEdit, TextEdit};
 pub use rope::Rope;

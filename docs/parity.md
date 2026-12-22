@@ -16,7 +16,10 @@ from `cargo xtask parity`.
 | Line move / duplicate / delete / indent / toggle comment | done | `ascode-text::ops` |
 | Syntax highlighting, 10 languages, 2 themes | done | `ascode-syntax` |
 | Find in file, replace | done | `ascode-text`, `ascode-gui` |
-| Folding, bracket pairs, snippets, inline diff | planned | — |
+| Folding, sticky scroll | planned | — |
+| Indent guides, bracket-pair highlight | done | `ascode-text::brackets`, `ascode-gui` |
+| Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
+| Inline and side-by-side diff views | done | `ascode-gui::scm` |
 | Minimap, decorations, hit-testing | partial (models) | `ascode-ui` |
 
 ## Workbench
@@ -42,6 +45,7 @@ from `cargo xtask parity`.
 | Search across files (literal + regex subset) | done | `ascode-workspace` |
 | Git status decorations | partial (parser + CLI) | `ascode-workspace` |
 | SCM view | done | `ascode-gui` |
+| Git gutter and overview-ruler change markers | done | `ascode-scm::gutter`, `ascode-gui` |
 | Debug adapter protocol, notebooks, chat | planned | — |
 
 ## Platform services
@@ -54,7 +58,8 @@ from `cargo xtask parity`.
 | Extension manifests + activation events | done | `ascode-ext` |
 | Extension host process + API bridge | planned | `ascode-ext` |
 | PTY terminal (forkpty, non-blocking reads, `TIOCSWINSZ` resize, `TERM` setup) | done | `ascode-terminal` |
-| File watchers, user data sync, telemetry | planned | — |
+| File watchers (one per workspace folder, self-save suppression) | done | `ascode-workspace`, `ascode-gui` |
+| User data sync, telemetry | planned | — |
 | Remote workspaces | planned | — |
 
 ## Android
@@ -74,18 +79,19 @@ Measured with `cargo xtask parity` (regenerate the table below with
 
 | Area | Upstream LOC | AsCode Rust LOC | Ratio |
 |---|---:|---:|---:|
-| `src/vs/base` | 184,020 | 2,973 | 1.62% |
+| `src/vs/base` | 184,020 | 4,211 | 2.29% |
 | `src/vs/editor` | 306,386 | 3,169 | 1.03% |
-| `src/vs/platform` | 1,264,441 | 6,018 | 0.48% |
-| `src/vs/workbench` | 2,606,017 | 23,163 | 0.89% |
-| **total** | **4,360,864** | **35,323** | **0.81%** |
+| `src/vs/platform` | 1,264,441 | 6,930 | 0.55% |
+| `src/vs/workbench` | 2,606,017 | 26,812 | 1.03% |
+| **total** | **4,360,864** | **41,122** | **0.94%** |
 
 Every crate belongs to exactly one area, so no line is counted twice or
 dropped; `ascode-gui` (which carries both editor rendering and the workbench)
 is attributed to `workbench`. Tooling crates (`ascode-cli`, `ascode-testing`,
-1,128 lines) are excluded from the ratio and reported apart, for 36,451 lines
-across `crates/` in total. Earlier revisions of this table counted only
-`base`/`editor`/`platform` crates and showed 6,388 lines.
+1,220 lines) are excluded from the ratio and reported apart, for 42,342 lines
+across `crates/` in total (42,653 including `xtask`). Earlier revisions of this
+table counted only `base`/`editor`/`platform` crates and showed 6,388 lines;
+the upstream column is unchanged because `reference/vscode` is not vendored.
 
 The 96.2% target applies to the *composition* of this repository (Rust versus
 other languages), which is currently 100%. Feature parity is the table above,
