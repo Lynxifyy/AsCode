@@ -5655,6 +5655,8 @@ impl EditorApp {
         let doc = self.open.get_mut(index)?;
         let tab_width = self.settings.tab_size();
         let word_wrap = self.word_wrap;
+        let sticky_bg = self.colors.editor;
+        let sticky_fg = self.colors.muted;
         let guide_color = egui::Color32::from_rgba_unmultiplied(
             self.colors.border.r(),
             self.colors.border.g(),
@@ -5762,6 +5764,56 @@ impl EditorApp {
                     ),
                 );
                 painter.rect_filled(rect, 0.0, tint);
+            }
+        }
+        if !word_wrap {
+            let mut first_visible = 0usize;
+            let mut row_top = output.galley_pos.y;
+            for (row_index, row) in output.galley.rows.iter().enumerate() {
+                if row_top + row.size.y > output.text_clip_rect.top() {
+                    first_visible = row_index;
+                    break;
+                }
+                row_top += row.size.y;
+            }
+            let scrolled = row_top > output.text_clip_rect.top() + 1.0;
+            if scrolled && first_visible > 0 {
+                let lines: Vec<&str> = text.split('\n').collect();
+                let scopes = editing::sticky_scopes(&lines, first_visible, tab_width);
+                if !scopes.is_empty() {
+                    let font = egui::FontId::monospace(font_size);
+                    let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' '));
+                    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font)).max(8.0);
+                    let top = output.text_clip_rect.top();
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(output.text_clip_rect.left(), top),
+                        egui::pos2(
+                            output.text_clip_rect.right(),
+                            top + row_height * scopes.len() as f32,
+                        ),
+                    );
+                    let painter = ui.painter().with_clip_rect(bar);
+                    painter.rect_filled(bar, 0.0, sticky_bg);
+                    for (slot, &line) in scopes.iter().enumerate() {
+                        let indent = lines[line]
+                            .chars()
+                            .take_while(|c| c.is_whitespace())
+                            .count();
+                        let y = top + slot as f32 * row_height;
+                        painter.text(
+                            egui::pos2(bar.left() + indent as f32 * char_width, y),
+                            egui::Align2::LEFT_TOP,
+                            lines[line].trim(),
+                            font.clone(),
+                            sticky_fg,
+                        );
+                    }
+                    painter.hline(
+                        bar.x_range(),
+                        bar.bottom(),
+                        egui::Stroke::new(1.0_f32, self.colors.border),
+                    );
+                }
             }
         }
         if active {

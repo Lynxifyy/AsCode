@@ -216,6 +216,54 @@ pub struct TypedEdit {
     pub text: String,
 }
 
+/// Lines worth pinning to the top of the viewport while `first` is the first
+/// visible line: the indentation chain that encloses it, outermost first.
+///
+/// Indentation is the only signal, so this works for every language the
+/// lexer knows without a parse tree, which is what sticky scroll needs.
+pub fn sticky_scopes(lines: &[&str], first: usize, tab_width: usize) -> Vec<usize> {
+    if first == 0 || first >= lines.len() {
+        return Vec::new();
+    }
+    let tab_width = tab_width.max(1);
+    let indent = |line: &str| -> usize {
+        let mut width = 0;
+        for c in line.chars() {
+            match c {
+                ' ' => width += 1,
+                '\t' => width += tab_width - (width % tab_width),
+                _ => break,
+            }
+        }
+        width
+    };
+    let mut chain = Vec::new();
+    let mut current = first;
+    while chain.len() < 8 {
+        let base = indent(lines[current]);
+        let mut found = None;
+        for index in (0..current).rev() {
+            if lines[index].trim().is_empty() {
+                continue;
+            }
+            if indent(lines[index]) < base {
+                found = Some(index);
+                break;
+            }
+        }
+        match found {
+            Some(index) => {
+                chain.push(index);
+                current = index;
+            }
+            None => break,
+        }
+    }
+    chain.reverse();
+    chain.truncate(3);
+    chain
+}
+
 /// Typing an opener over a selection wraps the selection instead of replacing
 /// it: `(foo)` for `foo` with `(`, `"foo"` with `"`. Returns the replacement
 /// edit and the selection to leave behind (the wrapped text, still selected).
@@ -789,6 +837,26 @@ mod tests {
             out = type_into(&out.text, out.caret, &[c], false, 4, true);
         }
         out
+    }
+
+    #[test]
+    fn sticky_scopes_follow_the_indentation_chain() {
+        let text = "fn main() {\n    let x = 1;\n    if x {\n        body();\n    }\n}\n";
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(sticky_scopes(&lines, 3, 4), vec![0, 2]);
+        assert_eq!(sticky_scopes(&lines, 1, 4), vec![0]);
+        assert_eq!(sticky_scopes(&lines, 0, 4), Vec::<usize>::new());
+        assert_eq!(sticky_scopes(&lines, 4, 4), vec![0]);
+    }
+
+    #[test]
+    fn sticky_scopes_ignore_blank_lines_and_keep_three() {
+        let text = "a\n  b\n\n    c\n        d\n            e\n                f\n";
+        let lines: Vec<&str> = text.lines().collect();
+        let scopes = sticky_scopes(&lines, 6, 4);
+        assert_eq!(scopes.len(), 3);
+        assert!(scopes.iter().all(|&line| line < 6));
+        assert_eq!(sticky_scopes(&lines, 5, 4).len(), 3);
     }
 
     #[test]
