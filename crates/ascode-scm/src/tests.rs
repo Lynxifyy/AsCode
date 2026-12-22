@@ -165,6 +165,47 @@ fn diff_parses_hunks_with_line_numbers() {
 }
 
 #[test]
+fn gutter_marks_modified_and_added_lines() {
+    let fixture = Fixture::new("gutter-unstaged");
+    fixture.write("a.txt", "one\ntwo\nthree\n");
+    fixture.commit_all("base");
+    fixture.write("a.txt", "one\ntwo changed\nthree\nfour\n");
+
+    let marks = fixture.repo.gutter("a.txt").unwrap();
+    assert_eq!(
+        marks,
+        vec![
+            LineDecoration {
+                line: 1,
+                kind: LineChange::Modified
+            },
+            LineDecoration {
+                line: 3,
+                kind: LineChange::Added
+            },
+        ]
+    );
+}
+
+#[test]
+fn gutter_falls_back_to_staged_changes() {
+    let fixture = Fixture::new("gutter-staged");
+    fixture.write("a.txt", "one\n");
+    fixture.commit_all("base");
+    fixture.write("a.txt", "one\ntwo\n");
+    fixture.repo.stage(&["a.txt".into()]).unwrap();
+
+    let marks = fixture.repo.gutter("a.txt").unwrap();
+    assert_eq!(
+        marks,
+        vec![LineDecoration {
+            line: 1,
+            kind: LineChange::Added
+        }]
+    );
+}
+
+#[test]
 fn staged_diff_is_separate_from_work_tree_diff() {
     let fixture = Fixture::new("staged");
     fixture.write("a.txt", "one\n");

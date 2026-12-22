@@ -12,11 +12,13 @@
 
 mod blame;
 mod diff;
+mod gutter;
 mod native;
 mod status;
 
 pub use blame::BlameLine;
 pub use diff::{Diff, DiffLine, DiffLineKind, FileDiff, Hunk};
+pub use gutter::{LineChange, LineDecoration};
 pub use status::{ChangeKind, FileChange, Status};
 
 use std::fmt;
@@ -349,6 +351,18 @@ impl Repo {
         }
         let text = self.git(&args)?;
         Ok(diff::parse(&text))
+    }
+
+    /// Line decorations for the editor gutter. Unstaged edits are compared
+    /// against the index; a file whose only change is staged falls back to the
+    /// staged diff so the markers do not disappear the moment it is staged.
+    pub fn gutter(&self, path: &str) -> Result<Vec<LineDecoration>, GitError> {
+        let unstaged = self.diff(Some(path), false)?;
+        if !unstaged.is_empty() {
+            return Ok(gutter::decorations(&unstaged));
+        }
+        let staged = self.diff(Some(path), true)?;
+        Ok(gutter::decorations(&staged))
     }
 
     /// Diff of a commit against its parent, optionally limited to one path.

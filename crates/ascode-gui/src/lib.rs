@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use ascode_commands::{default_commands, Command, Registry};
 use ascode_config::Settings;
 use ascode_keymap::{ContextMap, KeyChord, Keymap, Resolution, Resolver};
+use ascode_scm::{ChangeKind, LineChange, LineDecoration};
 use ascode_syntax::{Highlighter, Theme, TokenKind, TokenizedLine};
 use ascode_text::{ops, CursorSet, Position, Range, Selection, TextBuffer};
 use ascode_ui::{layout, Metrics, Rect, Tab, Tabs, WorkbenchVisibility};
@@ -174,6 +175,13 @@ struct OpenDocument {
     /// Tabstops of an accepted snippet, as char offsets into `text`. Cleared
     /// when a command edits the buffer or the user leaves snippet mode.
     snippet: Option<SnippetSession>,
+    /// Git line decorations for the gutter, zero-based on the new side.
+    gutter: Vec<LineDecoration>,
+    /// Set when the buffer changed; the refresh waits for a short pause so a
+    /// burst of typing does not spawn one `git diff` per keystroke.
+    gutter_dirty: bool,
+    /// When the buffer last changed, or when the gutter last refreshed.
+    gutter_touched: Option<std::time::Instant>,
 }
 
 /// Where a snippet can still send the caret.
@@ -209,6 +217,9 @@ impl OpenDocument {
             language_explicit: false,
             synced_version: 1,
             snippet: None,
+            gutter: Vec::new(),
+            gutter_dirty: true,
+            gutter_touched: None,
         };
         doc.rehighlight();
         doc
@@ -332,6 +343,56 @@ pub(crate) fn parse_color(hex: &str) -> Option<Color32> {
     let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
     let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
     Some(Color32::from_rgb(r, g, b))
+}
+
+/// Git's own gutter colours: green added, blue modified, red deleted.
+fn gutter_color(kind: LineChange) -> Color32 {
+    match kind {
+        LineChange::Added => Color32::from_rgb(0x2E, 0xA0, 0x43),
+        LineChange::Modified => Color32::from_rgb(0x1B, 0x6E, 0xC2),
+        LineChange::Deleted => Color32::from_rgb(0xC7, 0x4E, 0x4E),
+    }
+}
+
+/// Draw the change bars in the line-number column.
+fn paint_gutter(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    decorations: &[LineDecoration],
+    font_size: f32,
+) {
+    if decorations.is_empty() {
+        return;
+    }
+    let font = FontId::monospace(font_size);
+    let line_height = ui.fonts_mut(|fonts| fonts.row_height(&font)).max(8.0);
+    let painter = ui.painter();
+    let x = rect.right() - 2.5;
+    for decoration in decorations {
+        let top = rect.top() + decoration.line as f32 * line_height;
+        let bar = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(3.0, line_height));
+        painter.rect_filled(bar, 1.0, gutter_color(decoration.kind));
+    }
+}
+
+/// Draw the overview ruler on the right edge of the editor viewport.
+fn paint_overview(
+    ui: &egui::Ui,
+    viewport: egui::Rect,
+    decorations: &[LineDecoration],
+    line_count: u32,
+) {
+    if decorations.is_empty() || line_count == 0 {
+        return;
+    }
+    let painter = ui.painter();
+    let x = viewport.right() - 4.0;
+    for decoration in decorations {
+        let fraction = decoration.line as f32 / line_count as f32;
+        let y = viewport.top() + fraction * viewport.height();
+        let mark = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(3.0, 2.0));
+        painter.rect_filled(mark, 0.0, gutter_color(decoration.kind));
+    }
 }
 
 /// Android bug reports need the GPU and API level: the workbench renders
@@ -1458,6 +1519,7 @@ impl EditorApp {
                 self.docs.open(&doc.uri, &doc.path, &doc.language, &text);
                 self.open.push(doc);
                 self.active = self.open.len() - 1;
+                self.refresh_gutter(self.active);
                 self.needs_job = true;
                 self.status = format!("Opened {}", path.display());
                 let doc = &self.open[self.active];
@@ -1478,6 +1540,51 @@ impl EditorApp {
 
     fn active_doc(&self) -> Option<&OpenDocument> {
         self.open.get(self.active)
+    }
+
+    /// True when the active buffer changed and the gutter refresh has waited
+    /// long enough to look again.
+    fn gutter_due(&self, index: usize) -> bool {
+        self.open
+            .get(index)
+            .map(|doc| {
+                doc.gutter_dirty
+                    && doc
+                        .gutter_touched
+                        .map(|touched| touched.elapsed() >= std::time::Duration::from_millis(600))
+                        .unwrap_or(true)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Recompute one document's git gutter against the index.
+    fn refresh_gutter(&mut self, index: usize) {
+        let Some(repo) = self.scm.repo.clone() else {
+            return;
+        };
+        let Some(doc) = self.open.get(index) else {
+            return;
+        };
+        let Some(relative) = repo.relative(&doc.path) else {
+            return;
+        };
+        let untracked = self.scm.status.unstaged.iter().any(|change| {
+            change.path == relative && change.kind == ChangeKind::Untracked
+        });
+        let mut decorations = repo.gutter(&relative).unwrap_or_default();
+        if decorations.is_empty() && untracked {
+            decorations = (0..doc.buffer.line_count())
+                .map(|line| LineDecoration {
+                    line,
+                    kind: LineChange::Added,
+                })
+                .collect();
+        }
+        if let Some(doc) = self.open.get_mut(index) {
+            doc.gutter = decorations;
+            doc.gutter_dirty = false;
+            doc.gutter_touched = Some(std::time::Instant::now());
+        }
     }
 
     fn save(&mut self, save_as: bool) {
@@ -1522,6 +1629,7 @@ impl EditorApp {
                 let (language, text) = (doc.language.clone(), doc.text.clone());
                 self.lsp.save(&language, &path, &text);
             }
+            self.refresh_gutter(self.active);
         }
     }
 
@@ -1909,6 +2017,8 @@ impl EditorApp {
             doc.text = doc.buffer.text();
             doc.dirty = true;
             doc.snippet = None;
+            doc.gutter_dirty = true;
+            doc.gutter_touched = Some(std::time::Instant::now());
             doc.rehighlight();
             let primary = doc.buffer.cursors().primary();
             let position = primary.active;
@@ -5199,6 +5309,11 @@ impl EditorApp {
         let needs_job = self.needs_job;
         let active = index == self.active;
         let accent = self.colors.accent;
+        // The git gutter refreshes after a pause, so typing does not run a
+        // diff per keystroke and a burst of edits is one refresh.
+        if active && self.gutter_due(index) {
+            self.refresh_gutter(index);
+        }
         // egui's text widget gives up focus on Escape, so collapsing the extra
         // cursors has to happen before the widget sees the key.
         if active
@@ -5225,6 +5340,7 @@ impl EditorApp {
         }
         let job = doc.highlight_job.clone();
         let line_count = doc.buffer.line_count();
+        let decorations = doc.gutter.clone();
         let gutter = parse_color(&theme.gutter).unwrap_or(Color32::GRAY);
         let mut numbers = String::with_capacity(line_count as usize * 6);
         for line in 1..=line_count {
@@ -5232,6 +5348,7 @@ impl EditorApp {
         }
         let id = editor_widget_id(index);
         let height = ui.available_height();
+        let viewport = ui.available_rect_before_wrap();
         let text = &mut doc.text;
         let mut layouter = move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
             ui.painter().layout_job(job.clone())
@@ -5243,7 +5360,7 @@ impl EditorApp {
             .show(ui, |ui| {
                 let output = ui
                     .horizontal_top(|ui| {
-                        ui.add(
+                        let numbers_response = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(numbers)
                                     .monospace()
@@ -5252,6 +5369,7 @@ impl EditorApp {
                             )
                             .selectable(false),
                         );
+                        paint_gutter(ui, numbers_response.rect, &decorations, font_size);
                         egui::TextEdit::multiline(text)
                             .id(id)
                             .font(egui::FontId::monospace(font_size))
@@ -5277,6 +5395,7 @@ impl EditorApp {
                 output
             })
             .inner;
+        paint_overview(ui, viewport, &decorations, line_count);
         if active {
             self.reveal_caret = false;
         }
@@ -5391,6 +5510,8 @@ impl EditorApp {
             self.text_changed = true;
             self.lsp_dirty = true;
             self.lsp_change_at = Some(std::time::Instant::now());
+            doc.gutter_dirty = true;
+            doc.gutter_touched = Some(std::time::Instant::now());
             if !doc.language_explicit {
                 self.detect_pending = true;
             }
