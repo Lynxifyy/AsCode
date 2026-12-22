@@ -314,6 +314,10 @@ pub fn default_commands() -> Registry {
             "Editor",
             Some("Ctrl+/"),
         ),
+        ("editor.fold", "Fold Region", "Editor", None),
+        ("editor.unfold", "Unfold Region", "Editor", None),
+        ("editor.foldAll", "Fold All", "Editor", None),
+        ("editor.unfoldAll", "Unfold All", "Editor", None),
         (
             "editor.action.smartSelect.expand",
             "Expand Selection",

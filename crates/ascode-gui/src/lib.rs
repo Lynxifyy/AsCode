@@ -184,6 +184,22 @@ struct OpenDocument {
     gutter_touched: Option<std::time::Instant>,
     /// Merge conflicts in the text, re-scanned whenever the buffer changes.
     conflicts: Vec<ascode_scm::Conflict>,
+    /// Blocks the user folded, by source line.
+    folds: Vec<ascode_text::fold::Fold>,
+    /// Every block that could be folded, recomputed from the text.
+    fold_candidates: Vec<ascode_text::fold::Fold>,
+    /// What the text widget edits: `text` with folded lines removed.
+    display: String,
+    /// The display text the widget started the frame with.
+    display_clean: String,
+    /// The source text `display` was built from.
+    display_source: String,
+    /// Source char offset for every display char offset, plus the end.
+    display_map: Vec<usize>,
+    /// Source line shown on each display row.
+    line_of_row: Vec<u32>,
+    /// Display row for each source line; `None` when a fold hides it.
+    row_of_line: Vec<Option<u32>>,
 }
 
 /// Where a snippet can still send the caret.
@@ -223,10 +239,79 @@ impl OpenDocument {
             gutter_dirty: true,
             gutter_touched: None,
             conflicts: Vec::new(),
+            folds: Vec::new(),
+            fold_candidates: Vec::new(),
+            display: String::new(),
+            display_clean: String::new(),
+            display_source: String::new(),
+            display_map: Vec::new(),
+            line_of_row: Vec::new(),
+            row_of_line: Vec::new(),
         };
         doc.rehighlight();
         doc.refresh_conflicts();
+        doc.refresh_folds(4);
+        doc.rebuild_display();
         doc
+    }
+
+    /// Recompute the foldable blocks and keep the user's folds inside the
+    /// text. Indentation folding uses the editor's tab width.
+    fn refresh_folds(&mut self, tab_width: usize) {
+        let lines: Vec<&str> = self.text.split('\n').collect();
+        self.fold_candidates = ascode_text::fold::candidates(&lines, tab_width);
+        let last = lines.len().saturating_sub(1) as u32;
+        self.folds.retain(|fold| fold.start < last);
+        for fold in &mut self.folds {
+            fold.end = fold.end.min(last);
+        }
+        self.folds.sort_by_key(|fold| fold.start);
+        self.folds.dedup();
+    }
+
+    /// Build the text the widget edits and the maps between it and the source.
+    fn rebuild_display(&mut self) {
+        let lines: Vec<&str> = self.text.split('\n').collect();
+        let mut display = String::with_capacity(self.text.len());
+        let mut map = Vec::with_capacity(self.text.chars().count() + 1);
+        let mut line_of_row = Vec::new();
+        let mut row_of_line = vec![None; lines.len()];
+        let mut source = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            let hidden = ascode_text::fold::hidden(&self.folds, index as u32);
+            if !hidden {
+                row_of_line[index] = Some(line_of_row.len() as u32);
+                line_of_row.push(index as u32);
+            }
+            for ch in line.chars() {
+                if !hidden {
+                    display.push(ch);
+                    map.push(source);
+                }
+                source += 1;
+            }
+            if index + 1 < lines.len() {
+                if !hidden {
+                    display.push('\n');
+                    map.push(source);
+                }
+                source += 1;
+            }
+        }
+        map.push(source);
+        self.display = display;
+        self.display_map = map;
+        self.line_of_row = line_of_row;
+        self.row_of_line = row_of_line;
+        self.display_clean = self.display.clone();
+        self.display_source = self.text.clone();
+    }
+
+    /// Keep the display in step with a wholesale replacement of `text`.
+    fn ensure_display(&mut self) {
+        if self.text != self.display_source {
+            self.rebuild_display();
+        }
     }
 
     /// Re-scan for conflict markers. The cheap `contains` keeps the scan off
@@ -266,7 +351,11 @@ impl OpenDocument {
         let mut job = LayoutJob::default();
         let font = FontId::monospace(font_size);
         let plain = parse_color(&theme.style(TokenKind::Plain).color);
+        let last_token = self.tokens.len().saturating_sub(1);
         for (index, line) in self.tokens.iter().enumerate() {
+            if ascode_text::fold::hidden(&self.folds, index as u32) {
+                continue;
+            }
             for token in &line.tokens {
                 let style = theme.style(token.kind);
                 job.append(
@@ -280,7 +369,7 @@ impl OpenDocument {
                     },
                 );
             }
-            if index + 1 < self.tokens.len() {
+            if index < last_token {
                 job.append(
                     "\n",
                     0.0,
@@ -296,10 +385,68 @@ impl OpenDocument {
         self.highlight_job = job;
     }
 
-    /// Apply the difference between the editor string and the buffer.
+    /// Apply what the widget did to the display string, or a command's
+    /// wholesale replacement of the source text, whichever happened.
     fn sync_from_editor(&mut self) {
+        if self.display != self.display_clean {
+            self.sync_display_edit();
+        } else if self.text != self.display_source {
+            self.sync_text_replacement();
+        }
+    }
+
+    /// Translate the widget's edit from display offsets to source offsets and
+    /// replay it into the buffer, so one keystroke is one undo step.
+    fn sync_display_edit(&mut self) {
+        let old: Vec<char> = self.display_clean.chars().collect();
+        let new: Vec<char> = self.display.chars().collect();
+        let mut prefix = 0;
+        while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < old.len().saturating_sub(prefix)
+            && suffix < new.len().saturating_sub(prefix)
+            && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let start = source_of(&self.display_map, prefix);
+        let old_end = source_of(&self.display_map, old.len() - suffix);
+        let replacement: String = new[prefix..new.len() - suffix].iter().collect();
+        if let Some(session) = self.snippet.as_mut() {
+            let new_end = start + replacement.chars().count();
+            let map = |pos: usize| -> usize {
+                if pos <= start {
+                    pos
+                } else if pos >= old_end {
+                    pos - old_end + new_end
+                } else {
+                    new_end
+                }
+            };
+            for (field_start, field_end) in session.stops.iter_mut() {
+                let (moved_start, moved_end) = (map(*field_start), map(*field_end));
+                *field_start = moved_start.min(moved_end);
+                *field_end = moved_end.max(moved_start);
+            }
+        }
+        let from = self.buffer.position_at(byte_of(&self.text, start));
+        let to = self.buffer.position_at(byte_of(&self.text, old_end));
+        self.buffer
+            .replace_typing(Range::new(from, to), &replacement);
+        self.text = self.buffer.text();
+        self.dirty = true;
+        self.rehighlight();
+        self.refresh_conflicts();
+        self.rebuild_display();
+    }
+
+    /// Apply a command's replacement of `text` to the buffer.
+    fn sync_text_replacement(&mut self) {
         let current = self.buffer.text();
         if current == self.text {
+            self.rebuild_display();
             return;
         }
         let old: Vec<char> = current.chars().collect();
@@ -343,9 +490,11 @@ impl OpenDocument {
         let end = self.buffer.position_at(old_end);
         self.buffer
             .replace_typing(Range::new(start, end), &replacement);
+        self.text = self.buffer.text();
         self.dirty = true;
         self.rehighlight();
         self.refresh_conflicts();
+        self.rebuild_display();
     }
 }
 
@@ -382,6 +531,51 @@ fn paint_gutter(ui: &egui::Ui, rect: egui::Rect, decorations: &[LineDecoration],
         let top = rect.top() + decoration.line as f32 * line_height;
         let bar = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(3.0, line_height));
         painter.rect_filled(bar, 1.0, gutter_color(decoration.kind));
+    }
+}
+
+/// Draw a fold chevron beside every line that starts a block. A right-pointing
+/// chevron means the block is folded.
+fn paint_fold_glyphs(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    lines: &[u32],
+    foldable: &[u32],
+    folded: &[u32],
+    row_height: f32,
+    color: Color32,
+) {
+    if foldable.is_empty() && folded.is_empty() {
+        return;
+    }
+    let painter = ui.painter();
+    for (row, &line) in lines.iter().enumerate() {
+        let is_folded = folded.binary_search(&line).is_ok();
+        if !is_folded && foldable.binary_search(&line).is_err() {
+            continue;
+        }
+        let center = egui::pos2(
+            rect.left() + 5.0,
+            rect.top() + row as f32 * row_height + row_height / 2.0,
+        );
+        let points = if is_folded {
+            vec![
+                egui::pos2(center.x - 2.5, center.y - 3.5),
+                egui::pos2(center.x + 3.0, center.y),
+                egui::pos2(center.x - 2.5, center.y + 3.5),
+            ]
+        } else {
+            vec![
+                egui::pos2(center.x - 3.5, center.y - 2.5),
+                egui::pos2(center.x + 3.5, center.y - 2.5),
+                egui::pos2(center.x, center.y + 3.0),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            points,
+            color,
+            egui::Stroke::NONE,
+        ));
     }
 }
 
@@ -1032,6 +1226,9 @@ pub struct EditorApp {
     caret_screen: Option<egui::Rect>,
     pending_caret: Option<usize>,
     pending_selection: Option<(usize, usize)>,
+    /// A gutter click asks for a fold toggle, applied before the next frame
+    /// builds the widget.
+    pending_fold_line: Option<u32>,
     /// Query the last `workspace/symbol` request carried, so the palette does
     /// not ask the same question twice.
     symbol_query: Option<String>,
@@ -1331,6 +1528,7 @@ impl EditorApp {
             caret_char: 0,
             caret_screen: None,
             pending_caret: None,
+            pending_fold_line: None,
             pending_selection: None,
             symbol_query: None,
             pending_accept: None,
@@ -1612,7 +1810,9 @@ impl EditorApp {
         }
         match ascode_platform::read_text(path) {
             Ok(text) => {
-                let doc = OpenDocument::new(path, &text);
+                let mut doc = OpenDocument::new(path, &text);
+                doc.refresh_folds(self.settings.tab_size());
+                doc.rebuild_display();
                 self.tabs.open(Tab::new(doc.uri.clone(), doc.title()));
                 self.docs.open(&doc.uri, &doc.path, &doc.language, &text);
                 self.open.push(doc);
@@ -1774,6 +1974,10 @@ impl EditorApp {
             }
             "editor.action.formatDocument" => self.request_format(),
             "editor.emmet.expandAbbreviation" => self.expand_emmet(),
+            "editor.fold" => self.fold_at_caret(true),
+            "editor.unfold" => self.fold_at_caret(false),
+            "editor.foldAll" => self.fold_all(true),
+            "editor.unfoldAll" => self.fold_all(false),
             "editor.action.smartSelect.expand" => self.smart_select(true),
             "editor.action.smartSelect.shrink" => self.smart_select(false),
             "workbench.action.gotoSymbol" => self.request_symbols(),
@@ -2118,6 +2322,7 @@ impl EditorApp {
     /// Publish a buffer a command rewrote: the editor text, the caret, the
     /// highlighting job and the language server all have to hear about it.
     fn after_buffer_edit(&mut self, doc_index: usize) {
+        let tab_width = self.settings.tab_size();
         let mut caret = None;
         if let Some(doc) = self.open.get_mut(doc_index) {
             doc.text = doc.buffer.text();
@@ -2127,6 +2332,8 @@ impl EditorApp {
             doc.gutter_touched = Some(std::time::Instant::now());
             doc.rehighlight();
             doc.refresh_conflicts();
+            doc.refresh_folds(tab_width);
+            doc.rebuild_display();
             let primary = doc.buffer.cursors().primary();
             let position = primary.active;
             let anchor = primary.anchor;
@@ -2216,6 +2423,80 @@ impl EditorApp {
         self.cursor = head;
         self.pending_selection = Some(selection);
         true
+    }
+
+    /// Fold the innermost block around the caret, or unfold the innermost
+    /// fold containing it.
+    fn fold_at_caret(&mut self, fold: bool) {
+        let line = self.cursor.line;
+        self.toggle_fold_line(self.active, line, fold);
+    }
+
+    /// Fold every block, or unfold everything.
+    fn fold_all(&mut self, fold: bool) {
+        let active = self.active;
+        let tab_width = self.settings.tab_size();
+        let caret = self.caret_char;
+        {
+            let Some(doc) = self.open.get_mut(active) else {
+                return;
+            };
+            doc.folds = if fold {
+                doc.fold_candidates.clone()
+            } else {
+                Vec::new()
+            };
+            doc.folds.sort_by_key(|block| block.start);
+            doc.rebuild_display();
+        }
+        self.needs_job = true;
+        self.pending_caret = Some(caret);
+        let _ = tab_width;
+    }
+
+    /// Apply a fold toggle to `line` in document `doc_index`.
+    fn toggle_fold_line(&mut self, doc_index: usize, line: u32, fold: bool) {
+        let caret = self.caret_char;
+        let mut changed = false;
+        {
+            let Some(doc) = self.open.get_mut(doc_index) else {
+                return;
+            };
+            if fold {
+                let target = doc
+                    .fold_candidates
+                    .iter()
+                    .filter(|block| block.start <= line && line <= block.end)
+                    .max_by_key(|block| block.start)
+                    .copied();
+                if let Some(block) = target {
+                    if !doc.folds.contains(&block) {
+                        doc.folds.push(block);
+                        changed = true;
+                    }
+                }
+            } else {
+                let target = doc
+                    .folds
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| block.start <= line && line <= block.end)
+                    .max_by_key(|(_, block)| block.start)
+                    .map(|(index, _)| index);
+                if let Some(index) = target {
+                    doc.folds.remove(index);
+                    changed = true;
+                }
+            }
+            if changed {
+                doc.folds.sort_by_key(|block| block.start);
+                doc.rebuild_display();
+            }
+        }
+        if changed {
+            self.needs_job = true;
+            self.pending_caret = Some(caret);
+        }
     }
 
     /// Grow or shrink the primary selection by one syntactic scope.
@@ -5581,6 +5862,14 @@ impl EditorApp {
 
     /// One editor pane: gutter, text and the caret decorations.
     fn editor_body(&mut self, ui: &mut egui::Ui, index: usize) -> Option<egui::Rect> {
+        if let Some(line) = self.pending_fold_line.take() {
+            let unfold = self
+                .open
+                .get(index)
+                .map(|doc| doc.folds.iter().any(|block| block.start == line))
+                .unwrap_or(false);
+            self.toggle_fold_line(index, line, !unfold);
+        }
         // Conflicts are resolved before the widget is built, so the rest of
         // this frame already draws the resolved text.
         let conflicts = self
@@ -5653,6 +5942,7 @@ impl EditorApp {
             self.remove_secondary_cursors();
         }
         let doc = self.open.get_mut(index)?;
+        doc.ensure_display();
         let tab_width = self.settings.tab_size();
         let word_wrap = self.word_wrap;
         let sticky_bg = self.colors.editor;
@@ -5674,16 +5964,50 @@ impl EditorApp {
         }
         let job = doc.highlight_job.clone();
         let line_count = doc.buffer.line_count();
-        let decorations = doc.gutter.clone();
+        let decorations: Vec<LineDecoration> = doc
+            .gutter
+            .iter()
+            .filter_map(|decoration| {
+                doc.row_of_line
+                    .get(decoration.line as usize)
+                    .copied()
+                    .flatten()
+                    .map(|row| LineDecoration {
+                        line: row,
+                        kind: decoration.kind,
+                    })
+            })
+            .collect();
         let gutter = parse_color(&theme.gutter).unwrap_or(Color32::GRAY);
-        let mut numbers = String::with_capacity(line_count as usize * 6);
-        for line in 1..=line_count {
-            numbers.push_str(&format!("{line:>5}\n"));
+        let rows = doc.line_of_row.len();
+        let mut numbers = String::with_capacity(rows * 7);
+        for (row, &line) in doc.line_of_row.iter().enumerate() {
+            let folded = doc.folds.iter().any(|fold| fold.start == line);
+            numbers.push_str(&format!(
+                "{:>5}{}",
+                line + 1,
+                if folded { '\u{22EF}' } else { ' ' }
+            ));
+            if row + 1 < rows {
+                numbers.push('\n');
+            }
         }
         let id = editor_widget_id(index);
+        let mut fold_starts: Vec<u32> = doc
+            .fold_candidates
+            .iter()
+            .map(|block| block.start)
+            .collect();
+        fold_starts.sort_unstable();
+        let mut folded_starts: Vec<u32> = doc.folds.iter().map(|block| block.start).collect();
+        folded_starts.sort_unstable();
+        let line_of_row = doc.line_of_row.clone();
+        let row_height = ui
+            .fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(font_size)))
+            .max(8.0);
         let height = ui.available_height();
         let viewport = ui.available_rect_before_wrap();
-        let text = &mut doc.text;
+        let text = &mut doc.display;
         let mut layouter = move |ui: &egui::Ui, _string: &dyn egui::TextBuffer, _wrap: f32| {
             ui.painter().layout_job(job.clone())
         };
@@ -5704,6 +6028,36 @@ impl EditorApp {
                             .selectable(false),
                         );
                         paint_gutter(ui, numbers_response.rect, &decorations, font_size);
+                        paint_fold_glyphs(
+                            ui,
+                            numbers_response.rect,
+                            &line_of_row,
+                            &fold_starts,
+                            &folded_starts,
+                            row_height,
+                            gutter,
+                        );
+                        let hit = ui.interact(
+                            numbers_response.rect,
+                            id.with("fold-hit"),
+                            egui::Sense::click(),
+                        );
+                        if hit.clicked() {
+                            if let Some(pos) = hit.interact_pointer_pos() {
+                                let row =
+                                    ((pos.y - numbers_response.rect.top()) / row_height).floor();
+                                if row >= 0.0 {
+                                    if let Some(&line) = line_of_row.get(row as usize) {
+                                        let foldable = fold_starts.binary_search(&line).is_ok()
+                                            || folded_starts.binary_search(&line).is_ok();
+                                        if foldable {
+                                            self.pending_fold_line = Some(line);
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let output = egui::TextEdit::multiline(text)
                             .id(id)
                             .font(egui::FontId::monospace(font_size))
@@ -5735,26 +6089,26 @@ impl EditorApp {
                 output
             })
             .inner;
-        paint_overview(ui, viewport, &decorations, line_count);
+        paint_overview(ui, viewport, &doc.gutter, line_count);
         if !conflicts.is_empty() {
             let tint = egui::Color32::from_rgba_unmultiplied(0xF1, 0x4C, 0x4C, 24);
             let painter = ui.painter();
             for conflict in &conflicts {
+                let start = display_of(
+                    &doc.display_map,
+                    caret_of(&doc.text, conflict.start as u32, 0),
+                );
+                let end = display_of(
+                    &doc.display_map,
+                    caret_of(&doc.text, conflict.end as u32 + 1, 0),
+                );
                 let from = output
                     .galley
-                    .pos_from_cursor(egui::text::CCursor::new(caret_of(
-                        text,
-                        conflict.start as u32,
-                        0,
-                    )))
+                    .pos_from_cursor(egui::text::CCursor::new(start))
                     .translate(output.galley_pos.to_vec2());
                 let to = output
                     .galley
-                    .pos_from_cursor(egui::text::CCursor::new(caret_of(
-                        text,
-                        conflict.end as u32 + 1,
-                        0,
-                    )))
+                    .pos_from_cursor(egui::text::CCursor::new(end))
                     .translate(output.galley_pos.to_vec2());
                 let rect = egui::Rect::from_min_max(
                     egui::pos2(output.text_clip_rect.left(), from.top()),
@@ -5832,7 +6186,8 @@ impl EditorApp {
             if let Some(pos) = output.response.interact_pointer_pos() {
                 let at = output.galley.cursor_from_pos(pos - output.galley_pos).index;
                 if Some(at) != output.cursor_range.map(|range| range.primary.index) {
-                    self.pending_caret = Some(at.min(text.chars().count()));
+                    self.pending_caret =
+                        Some(source_of(&doc.display_map, at.min(text.chars().count())));
                 }
             }
         }
@@ -5846,6 +6201,8 @@ impl EditorApp {
                 None => self.pending_caret.take().map(|at| (at, at)),
             };
             if let Some((anchor, at)) = pending {
+                let anchor = display_of(&doc.display_map, anchor);
+                let at = display_of(&doc.display_map, at);
                 if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id)
                 {
                     state
@@ -5864,7 +6221,7 @@ impl EditorApp {
         }
         let caret_index = applied
             .or_else(|| output.cursor_range.map(|range| range.primary.index))
-            .unwrap_or(self.caret_char);
+            .unwrap_or_else(|| display_of(&doc.display_map, self.caret_char));
         let caret_rect = output
             .galley
             .pos_from_cursor(egui::text::CCursor::new(caret_index))
@@ -5880,7 +6237,9 @@ impl EditorApp {
             let error_red = egui::Color32::from_rgb(0xF1, 0x4C, 0x4C);
             let warning_amber = egui::Color32::from_rgb(0xCC, 0xA7, 0x00);
             for problem in &self.problems {
-                let (start, end) = editing::problem_span(text, problem);
+                let (start, end) = editing::problem_span(&doc.text, problem);
+                let start = display_of(&doc.display_map, start);
+                let end = display_of(&doc.display_map, end);
                 let from = output
                     .galley
                     .pos_from_cursor(egui::text::CCursor::new(start))
@@ -5905,8 +6264,10 @@ impl EditorApp {
                     egui::StrokeKind::Outside,
                 );
             }
-            if let Some((open_at, close_at)) = editing::matching_brackets(text, caret_index) {
+            let caret_source = source_of(&doc.display_map, caret_index);
+            if let Some((open_at, close_at)) = editing::matching_brackets(&doc.text, caret_source) {
                 for at in [open_at, close_at] {
+                    let at = display_of(&doc.display_map, at);
                     let at_rect = output
                         .galley
                         .pos_from_cursor(egui::text::CCursor::new(at))
@@ -5939,23 +6300,30 @@ impl EditorApp {
         // `cursor_range` is `None` whenever the editor does not hold focus (the
         // palette, for one). Keeping the last known caret there is what lets
         // commands run against the right position after focus moved away.
+        // The widget speaks display offsets; everything else in the app speaks
+        // source offsets, so translate once, before the sync rebuilds the map.
+        let mut moved: Option<(usize, usize)> = None;
         if active {
             if let Some(range) = output.cursor_range {
+                let anchor = source_of(&doc.display_map, range.secondary.index);
+                let head = source_of(&doc.display_map, range.primary.index);
                 if applied.is_none() {
                     // A caret move without an edit ends the typing group; a
                     // keystroke that egui inserted itself must not, or every
                     // character would undo on its own.
-                    if !edited && range.primary.index != self.caret_char {
+                    if !edited && head != self.caret_char {
                         doc.buffer.break_undo_group();
                     }
-                    self.caret_char = range.primary.index;
+                    self.caret_char = head;
                 }
+                moved = Some((anchor, head));
                 self.caret_screen = Some(caret_rect);
-                let byte = text
+                let byte = doc
+                    .text
                     .char_indices()
                     .nth(self.caret_char)
                     .map(|(offset, _)| offset)
-                    .unwrap_or(text.len());
+                    .unwrap_or(doc.text.len());
                 self.cursor = doc.buffer.position_at(byte);
             }
         }
@@ -5965,13 +6333,11 @@ impl EditorApp {
         // dragged. It only happens when the widget moved the caret itself, so
         // a multi-cursor set from a command survives the next frame.
         if active && applied.is_none() {
-            if let Some(range) = output.cursor_range {
-                if range.primary.index != was_caret {
-                    let anchor = byte_of(&doc.text, range.secondary.index);
-                    let primary = byte_of(&doc.text, range.primary.index);
+            if let Some((anchor, head)) = moved {
+                if head != was_caret {
                     let selection = Selection::new(
-                        doc.buffer.position_at(anchor),
-                        doc.buffer.position_at(primary),
+                        doc.buffer.position_at(byte_of(&doc.text, anchor)),
+                        doc.buffer.position_at(byte_of(&doc.text, head)),
                     );
                     doc.buffer.set_cursors(CursorSet::single(selection));
                 }
@@ -8829,6 +9195,22 @@ fn carets_after_replacements(sorted: &[(usize, usize)], inserted: usize) -> Vec<
     carets
 }
 
+/// Display char offset for a source char offset. A position inside a folded
+/// block lands on the first visible character after it.
+fn display_of(map: &[usize], source: usize) -> usize {
+    match map.binary_search(&source) {
+        Ok(index) => index,
+        Err(index) => index.min(map.len().saturating_sub(1)),
+    }
+}
+
+/// Source char offset for a display char offset.
+fn source_of(map: &[usize], display: usize) -> usize {
+    map.get(display)
+        .copied()
+        .unwrap_or_else(|| map.last().copied().unwrap_or(0))
+}
+
 fn byte_of(text: &str, char_index: usize) -> usize {
     text.char_indices()
         .nth(char_index)
@@ -9074,6 +9456,61 @@ pub fn editor_rect(window: egui::Rect, metrics: Metrics, sidebar: bool, panel: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folding_hides_lines_from_the_display() {
+        let mut doc = OpenDocument::new(
+            std::path::Path::new("/tmp/fold.rs"),
+            "fn main() {\n    a;\n    b;\n}\n",
+        );
+        assert_eq!(doc.display, doc.text);
+        doc.folds = vec![ascode_text::fold::Fold { start: 0, end: 2 }];
+        doc.rebuild_display();
+        assert_eq!(doc.display, "fn main() {\n}\n");
+        assert_eq!(doc.line_of_row, vec![0, 3, 4]);
+        assert_eq!(doc.row_of_line, vec![Some(0), None, None, Some(1), Some(2)]);
+        // A caret inside the hidden block lands on the line after it.
+        let hidden = caret_of(&doc.text, 2, 0);
+        let displaced = source_of(&doc.display_map, display_of(&doc.display_map, hidden));
+        assert_eq!(displaced, caret_of(&doc.text, 3, 0));
+        // A caret on the header line is unaffected.
+        let header = caret_of(&doc.text, 0, 3);
+        assert_eq!(
+            source_of(&doc.display_map, display_of(&doc.display_map, header)),
+            header
+        );
+    }
+
+    #[test]
+    fn editing_the_display_edits_the_hidden_source() {
+        let mut doc = OpenDocument::new(
+            std::path::Path::new("/tmp/fold.rs"),
+            "fn main() {\n    a;\n    b;\n}\n",
+        );
+        doc.folds = vec![ascode_text::fold::Fold { start: 0, end: 2 }];
+        doc.rebuild_display();
+        let start = caret_of(&doc.display, 1, 0);
+        let from = byte_of(&doc.display, start);
+        let to = byte_of(&doc.display, start + 1);
+        doc.display.replace_range(from..to, "");
+        doc.sync_from_editor();
+        assert_eq!(doc.text, "fn main() {\n    a;\n    b;\n\n");
+        assert_eq!(doc.display, "fn main() {\n\n");
+    }
+
+    #[test]
+    fn a_source_replacement_rebuilds_the_display() {
+        let mut doc = OpenDocument::new(
+            std::path::Path::new("/tmp/fold.rs"),
+            "fn main() {\n    a;\n}\n",
+        );
+        doc.folds = vec![ascode_text::fold::Fold { start: 0, end: 1 }];
+        doc.rebuild_display();
+        doc.text = "fn main() {\n    a;\n    b;\n}\n".to_string();
+        doc.sync_from_editor();
+        assert_eq!(doc.display, "fn main() {\n    b;\n}\n");
+        assert_eq!(doc.buffer.text(), doc.text);
+    }
 
     #[test]
     fn timestamp_has_the_expected_shape() {

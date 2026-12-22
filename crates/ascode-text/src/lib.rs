@@ -7,6 +7,7 @@
 
 mod buffer;
 mod edit;
+pub mod fold;
 pub mod ops;
 mod rope;
 mod selection;

@@ -16,7 +16,7 @@ from `cargo xtask parity`.
 | Line move / duplicate / delete / indent / toggle comment | done | `ascode-text::ops` |
 | Syntax highlighting, 10 languages, 2 themes | done | `ascode-syntax` |
 | Find in file, replace | done | `ascode-text`, `ascode-gui` |
-| Folding | planned | — |
+| Folding (indentation blocks, gutter chevrons, fold/unfold commands) | done | `ascode-text::fold`, `ascode-gui` |
 | Sticky scroll (indentation scopes) | done | `ascode-gui::editing` |
 | Indent guides | done | `ascode-gui` |
 | Auto-closing pairs, type-over, wrap selection | done | `ascode-gui::editing` |
