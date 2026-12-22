@@ -20,3 +20,5 @@ ascode-workspace = { path = "../ascode-workspace" }
 ascode-platform = { path = "../ascode-platform" }
 ascode-ext = { path = "../ascode-ext" }
 ascode-ai = { path = "../ascode-ai" }
+ascode-presence = { path = "../ascode-presence" }
+serde_json = { workspace = true }

@@ -284,6 +284,73 @@ fn common_page(
     );
     ui.add_space(10.0);
     ui.label(
+        RichText::new("Discord presence")
+            .size(13.0)
+            .color(colors.text)
+            .strong(),
+    );
+    ui.add_space(6.0);
+    let mut enabled = current.get_bool("discord.enabled").unwrap_or(true);
+    if ui
+        .checkbox(&mut enabled, "Share the active file on Discord")
+        .changed()
+    {
+        set_and_apply(state, current, action, "discord.enabled", enabled.into());
+    }
+    let mut snippet = current.get_bool("discord.showCodeSnippet").unwrap_or(false);
+    if ui
+        .checkbox(&mut snippet, "Include the current line of code")
+        .changed()
+    {
+        set_and_apply(
+            state,
+            current,
+            action,
+            "discord.showCodeSnippet",
+            snippet.into(),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "Off by default: the file name, line count and cursor are shared, the code is not.",
+        )
+        .size(11.5)
+        .color(colors.muted),
+    );
+    let mut app_id = current
+        .get_str("discord.applicationId")
+        .unwrap_or("")
+        .to_string();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Application id")
+                .size(12.0)
+                .color(colors.muted),
+        );
+        let response = ui.add_sized(
+            [ui.available_width() - 8.0, 24.0],
+            egui::TextEdit::singleline(&mut app_id).hint_text("123456789012345678"),
+        );
+        if response.lost_focus() && app_id != current.get_str("discord.applicationId").unwrap_or("")
+        {
+            set_and_apply(
+                state,
+                current,
+                action,
+                "discord.applicationId",
+                serde_json::Value::String(app_id.clone()),
+            );
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Create an application in the Discord Developer Portal and upload the art from crates/ascode-presence/assets. The status bar shows the connection; click it to pause.",
+        )
+        .size(11.5)
+        .color(colors.muted),
+    );
+    ui.add_space(10.0);
+    ui.label(
         RichText::new("The file on disk is plain JSONC and can be committed with a project.")
             .size(11.5)
             .color(colors.muted),

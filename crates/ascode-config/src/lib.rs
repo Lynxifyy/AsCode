@@ -168,6 +168,30 @@ impl Settings {
                 "integrated": { "shell": "", "fontSize": 13, "scrollback": 1000 }
             },
             "rust-analyzer": { "server": { "path": "rust-analyzer" } },
+            "discord": {
+                "enabled": true,
+                "applicationId": "",
+                "showFileName": true,
+                "showWorkspace": true,
+                "showLineCount": true,
+                "showCursorPosition": true,
+                "showLanguage": true,
+                "showElapsedTime": true,
+                "showCodeSnippet": false,
+                "snippetMaxChars": 64,
+                "idleTimeoutSeconds": 120,
+                "backgroundGraceSeconds": 60,
+                "transport": "auto",
+                "bridgeAddress": "127.0.0.1:6466",
+                "ignorePatterns": [
+                    "**/.env",
+                    "**/.env.*",
+                    "**/*.pem",
+                    "**/*.key",
+                    "**/secrets/**",
+                    "**/auth.json"
+                ]
+            },
             "ascode": {
                 "telemetry": false,
                 "updateChannel": "stable",

@@ -92,6 +92,25 @@ only `read`, `ls`, `glob` and `grep` run without asking. See
 [docs/ai.md](docs/ai.md) for the architecture, the request shapes and the safety
 model.
 
+## Discord Rich Presence
+
+The status bar shows whether Discord is reachable, and your profile can show the
+file you are in, its size, the caret and the language:
+
+```text
+AsCode
+Editing main.rs (142 lines)
+Workspace: ascode-gui · Ln 48, Col 12
+```
+
+Set `discord.applicationId` (create the application once in the Discord
+Developer Portal, upload the art in `crates/ascode-presence/assets`), and the
+desktop app talks to the running Discord client over its local socket. Android
+uses `ascode presence-bridge` on a machine that runs Discord. The code is never
+shared unless `discord.showCodeSnippet` is on; `.env`, keys and
+`discord.ignorePatterns` matches show as "a private file". Click the status bar
+item to pause. See [docs/discord-presence.md](docs/discord-presence.md).
+
 ## Extensions
 
 Extension packages install from a `.vsix`, the same file the VS Code

@@ -143,6 +143,7 @@ const AREAS: &[(&str, &str, &[&str])] = &[
             "ascode-terminal",
             "ascode-auth",
             "ascode-android",
+            "ascode-presence",
         ],
     ),
     (

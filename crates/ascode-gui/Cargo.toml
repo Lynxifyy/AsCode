@@ -25,6 +25,7 @@ ascode-workspace = { path = "../ascode-workspace" }
 ascode-platform = { path = "../ascode-platform" }
 ascode-terminal = { path = "../ascode-terminal" }
 ascode-ai = { path = "../ascode-ai" }
+ascode-presence = { path = "../ascode-presence" }
 ascode-scm = { path = "../ascode-scm" }
 ascode-lsp = { path = "../ascode-lsp" }
 ascode-ui = { path = "../ascode-ui" }

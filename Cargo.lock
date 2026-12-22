@@ -191,9 +191,11 @@ dependencies = [
  "ascode-config",
  "ascode-ext",
  "ascode-platform",
+ "ascode-presence",
  "ascode-syntax",
  "ascode-text",
  "ascode-workspace",
+ "serde_json",
 ]
 
 [[package]]
@@ -230,6 +232,7 @@ dependencies = [
  "ascode-keymap",
  "ascode-lsp",
  "ascode-platform",
+ "ascode-presence",
  "ascode-scm",
  "ascode-syntax",
  "ascode-terminal",
@@ -260,6 +263,18 @@ dependencies = [
 [[package]]
 name = "ascode-platform"
 version = "0.3.0"
+
+[[package]]
+name = "ascode-presence"
+version = "0.3.0"
+dependencies = [
+ "ascode-config",
+ "ascode-workspace",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "ascode-scm"

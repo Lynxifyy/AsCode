@@ -59,6 +59,13 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
             },
             _ => usage("ext <list|install|run>"),
         },
+        "presence-bridge" => presence_bridge(args.get(1).map(String::as_str)),
+        "presence" => match (args.get(1), args.get(2)) {
+            (Some(command), file) if command == "describe" => {
+                presence_describe(file.map(String::as_str))
+            }
+            _ => usage("presence <describe> [file]"),
+        },
         "bench" => bench(),
         other => {
             eprintln!("unknown command `{other}`");
@@ -145,6 +152,68 @@ fn ext_install(vsix: &Path) -> i32 {
     }
 }
 
+/// Run the LAN bridge so a phone running AsCode can show presence on this
+/// machine's Discord client.
+fn presence_bridge(address: Option<&str>) -> i32 {
+    let settings = Settings::defaults();
+    let config = ascode_presence::PresenceConfig::from_settings(&settings);
+    let listen = address.unwrap_or("127.0.0.1:6466").to_string();
+    if !config.application_id.trim().is_empty() {
+        println!("application id: {}", config.application_id);
+    }
+    let server = match ascode_presence::bridge::BridgeServer::bind(&listen) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("cannot listen on {listen}: {error}");
+            return 1;
+        }
+    };
+    println!("presence bridge listening on {listen}; press Ctrl-C to stop");
+    let transport = ascode_presence::ipc::DiscordIpc::new(config.application_id.clone());
+    server.serve(Box::new(transport));
+    0
+}
+
+/// Print what Discord would be told for a file, without sending anything.
+fn presence_describe(file: Option<&str>) -> i32 {
+    let settings = Settings::defaults();
+    let config = ascode_presence::PresenceConfig::from_settings(&settings);
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut snapshot =
+        ascode_presence::PresenceSnapshot::new(ascode_presence::ActivityState::Active, started);
+    if let Some(file) = file {
+        let path = Path::new(file);
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let language = ascode_syntax::language_id_for_path(file);
+        snapshot.file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        snapshot.file_path_rel = Some(file.to_string());
+        snapshot.language_id = Some(language.as_str().to_string());
+        snapshot.line_count = Some(text.lines().count());
+        snapshot.cursor_line = Some(1);
+        snapshot.cursor_col = Some(1);
+    }
+    snapshot.workspace_name = std::env::current_dir()
+        .ok()
+        .and_then(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()));
+    match ascode_presence::describe(&snapshot, &config) {
+        Some(activity) => {
+            let payload = activity.to_payload();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+            0
+        }
+        None => {
+            eprintln!("presence is off (set discord.applicationId in settings.json)");
+            1
+        }
+    }
+}
+
 fn usage(line: &str) -> i32 {
     eprintln!("usage: ascode {line}");
     2
@@ -156,6 +225,8 @@ fn print_help() {
          USAGE:\n  ascode <command> [args]\n\n\
          COMMANDS:\n  \
          highlight <file>     print a file with ANSI syntax colours\n  \
+         presence describe [file]  print the Discord activity for a file\n  \
+         presence-bridge [addr]    relay presence to this machine's Discord\n  \
          search <query> [dir] literal search across a tree\n  \
          tree [dir]           print the file tree\n  \
          status [dir]         git status summary\n  \

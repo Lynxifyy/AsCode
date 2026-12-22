@@ -1,0 +1,22 @@
+[package]
+name = "ascode-presence"
+description = "Discord Rich Presence: the activity model, its formatter, and the IPC and bridge transports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[features]
+default = []
+# Link the Discord Social SDK adapter on Android. Without it the bridge is used.
+discord-android-sdk = []
+
+[dependencies]
+ascode-config = { path = "../ascode-config" }
+ascode-workspace = { path = "../ascode-workspace" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+libc = { workspace = true }

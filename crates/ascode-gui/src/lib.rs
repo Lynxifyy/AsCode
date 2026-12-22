@@ -13,6 +13,7 @@ mod extensions;
 mod icons;
 mod lsp;
 mod merge;
+mod presence;
 mod projects;
 mod run;
 mod scm;
@@ -1339,6 +1340,8 @@ pub struct EditorApp {
     /// Chat panel state and the provider it talks to.
     ai: ai::AiState,
     ai_config: ascode_ai::ProviderConfig,
+    /// Discord Rich Presence: the worker handle and the idle timer.
+    presence: presence::State,
     ghost: Option<ai::Ghost>,
     ghost_rx: Option<std::sync::mpsc::Receiver<String>>,
     /// The caret a suggestion was last asked for, so idle frames do not ask
@@ -1570,6 +1573,7 @@ impl EditorApp {
                 ai_config.api_key = key.trim().to_string();
             }
         }
+        let presence = presence::State::new(&settings);
         let mut app = EditorApp {
             events,
             event_rx,
@@ -1662,6 +1666,7 @@ impl EditorApp {
             merge_tab: None,
             ai: ai::AiState::new(ai_config.model.clone(), ai_provider_label(&ai_config)),
             ai_config,
+            presence,
             ghost: None,
             ghost_rx: None,
             ghost_asked_for: None,
@@ -1682,6 +1687,66 @@ impl EditorApp {
             splash.step(1.0, "Ready");
         }
         app
+    }
+
+    /// Describe the active editor for Discord. Plain data, so the presence
+    /// rules stay testable away from the workbench.
+    fn presence_view(&self) -> presence::View {
+        let Some(doc) = self.active_doc() else {
+            return presence::View {
+                workspace_name: self
+                    .root
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+                ..presence::View::default()
+            };
+        };
+        let cursors = doc.buffer.cursors();
+        let selection = cursors.primary();
+        let caret = if selection.is_empty() && cursors.len() == 1 {
+            self.cursor
+        } else {
+            selection.active
+        };
+        let snippet = self
+            .settings
+            .get_bool("discord.showCodeSnippet")
+            .unwrap_or(false);
+        presence::View {
+            file_name: doc
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            file_path_rel: Some(presence::relative_path(&self.root, &doc.path)),
+            language: Some(doc.language.clone()),
+            line_count: Some(doc.buffer.line_count() as usize),
+            cursor_line: Some(caret.line + 1),
+            cursor_col: Some(caret.character + 1),
+            workspace_name: self
+                .root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            active_line_text: snippet.then(|| doc.buffer.line(caret.line).into_owned()),
+            is_dirty: doc.dirty,
+        }
+    }
+
+    /// Feed the presence worker once a frame. Input resets the idle timer; a
+    /// window without focus counts as backgrounded, which is how Android's
+    /// `onPause` reaches us (winit owns the activity's event handler).
+    fn pump_presence(&mut self, ctx: &egui::Context) {
+        let busy = ctx.input(|i| !i.events.is_empty());
+        if busy {
+            self.presence.note_input();
+        }
+        if self.presence.configured() {
+            // Idle has to flip while the user is away, so keep a slow heartbeat.
+            ctx.request_repaint_after(std::time::Duration::from_millis(1_000));
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let view = self.presence_view();
+        self.presence
+            .tick(&view, focused, std::time::Instant::now());
     }
 
     fn open_welcome(&mut self) {
@@ -4881,6 +4946,7 @@ impl EditorApp {
             doc.rehighlight();
         }
         self.word_wrap = self.settings.get_bool("editor.wordWrap").unwrap_or(false);
+        self.presence.reload(&self.settings);
         self.needs_job = true;
         self.notify("Settings saved");
     }
@@ -5897,6 +5963,29 @@ impl EditorApp {
                 };
                 if right_item(ui, &position, None, "position").clicked() {
                     self.open_palette(PaletteMode::GotoLine);
+                }
+                if self.presence.configured() {
+                    let status = self.presence.status();
+                    let paused = self.presence.paused();
+                    let label = match (&status.error, paused) {
+                        (_, true) => "Discord paused",
+                        (Some(_), _) => "Discord offline",
+                        (None, false) => "Discord",
+                    };
+                    let response = right_item(ui, label, Some(icons::Icon::Account), "presence");
+                    let tooltip = match (&status.error, paused) {
+                        (_, true) => "Presence paused — click to resume".to_string(),
+                        (Some(error), _) => {
+                            format!("Discord is not reachable: {error}\nClick to pause")
+                        }
+                        (None, false) => format!(
+                            "Sharing {} — click to pause",
+                            status.detail.unwrap_or_else(|| "the editor".into())
+                        ),
+                    };
+                    if response.on_hover_text(tooltip).clicked() {
+                        self.presence.toggle_paused();
+                    }
                 }
                 let (language, dirty) = self
                     .active_doc()
@@ -9406,6 +9495,7 @@ fn save_settings(settings: &Settings) {
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_file_events();
+        self.pump_presence(ctx);
         if !self.watchers.is_empty() {
             // Disk changes cannot wake egui by themselves; poll while idle.
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
