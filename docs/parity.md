@@ -88,19 +88,30 @@ Measured with `cargo xtask parity` (regenerate the table below with
 
 | Area | Upstream LOC | AsCode Rust LOC | Ratio |
 |---|---:|---:|---:|
-| `src/vs/base` | 184,020 | 4,211 | 2.29% |
-| `src/vs/editor` | 306,386 | 3,169 | 1.03% |
+| `src/vs/base` | 184,020 | 4,591 | 2.49% |
+| `src/vs/editor` | 306,386 | 3,473 | 1.13% |
 | `src/vs/platform` | 1,264,441 | 6,930 | 0.55% |
-| `src/vs/workbench` | 2,606,017 | 26,812 | 1.03% |
-| **total** | **4,360,864** | **41,122** | **0.94%** |
+| `src/vs/workbench` | 2,606,017 | 28,646 | 1.10% |
+| **total** | **4,360,864** | **43,640** | **1.00%** |
 
 Every crate belongs to exactly one area, so no line is counted twice or
 dropped; `ascode-gui` (which carries both editor rendering and the workbench)
 is attributed to `workbench`. Tooling crates (`ascode-cli`, `ascode-testing`,
-1,220 lines) are excluded from the ratio and reported apart, for 42,342 lines
-across `crates/` in total (42,653 including `xtask`). Earlier revisions of this
+1,220 lines) are excluded from the ratio and reported apart, for 44,860 lines
+across `crates/` in total. Earlier revisions of this
 table counted only `base`/`editor`/`platform` crates and showed 6,388 lines;
 the upstream column is unchanged because `reference/vscode` is not vendored.
+
+The upstream column was measured at `cf03ec84`. To regenerate both columns
+against the real repository:
+
+```sh
+git clone --filter=blob:none https://github.com/microsoft/vscode reference/vscode
+git -C reference/vscode checkout cf03ec84
+cargo xtask parity --markdown
+```
+
+`reference/` is in `.gitignore`, so the clone never reaches a commit.
 
 The 96.2% target applies to the *composition* of this repository (Rust versus
 other languages), which is currently 100%. Feature parity is the table above,
