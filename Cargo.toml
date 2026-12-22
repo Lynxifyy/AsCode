@@ -15,6 +15,7 @@ members = [
     "crates/ascode-ext",
     "crates/ascode-ui",
     "crates/ascode-platform",
+    "crates/ascode-ai",
     "crates/ascode-cli",
     "crates/ascode-gui",
     "crates/ascode-android",

@@ -139,6 +139,22 @@ remote (3) are only worth their cost once the editor can render a terminal,
 a diff and a folded document, because that is what extensions and remotes
 actually drive. Their designs depend on P3/P4/P5, which S0 delivers.
 
+## Landed outside the schedule: the AI agent
+
+The plan below never listed an agent, because upstream ships chat as a
+marketplace extension and the editor-side gaps were worth more first. AsCode now
+has one in-tree (`ascode-ai`): an OpenAI-compatible client with streaming tool
+calls, seven workspace-confined tools, an approval gate on the three that can
+change or run things, a chat panel, ghost-text inline completions and a headless
+`ascode ai` command. It replaces the "chat" entry that used to sit in `planned`
+and the "ghost text needs a provider" note. Architecture in `docs/ai.md`.
+
+The remaining AI-shaped gap is *context*: there is no embeddings index or
+semantic search, so the agent navigates with `grep`/`glob` like a person would.
+That is deliberate — it works on any workspace with no build step — and it is
+the natural next step if answer quality on large repositories matters more than
+setup cost.
+
 ## Definition of done (every item)
 
 - Unit tests for the new model types; no mocks of the code under test.

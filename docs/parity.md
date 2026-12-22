@@ -22,7 +22,7 @@ from `cargo xtask parity`.
 | Auto-closing pairs, type-over, wrap selection | done | `ascode-gui::editing` |
 | Column cursors (add cursor up/down, cursors to line ends) | done | `ascode-text::ops` |
 | Box selection (Alt+drag) with visible multi-cursor carets | done | `ascode-gui` |
-| Inline ghost-text completions | missing (needs an inline-completion provider; AsCode has no AI backend and most language servers do not implement `textDocument/inlineCompletion`) | — |
+| Inline ghost-text completions | done (FIM request to the configured provider, painted after the caret, Tab accepts, Escape dismisses; auto-ask on idle with `ai.inlineSuggestions`) | `ascode-ai`, `ascode-gui` |
 | Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
 | Smart select expand / shrink (word, brackets, quotes, line, document) | done | `ascode-text::smart`, `ascode-gui` |
 | Emmet HTML abbreviations (`>`, `+`, `.`, `#`, `[]`, `{}`, `*n`, `$`) | done | `ascode-syntax::emmet` |
@@ -56,7 +56,9 @@ from `cargo xtask parity`.
 | Git status decorations | partial (parser + CLI) | `ascode-workspace` |
 | SCM view | done | `ascode-gui` |
 | Git gutter and overview-ruler change markers | done | `ascode-scm::gutter`, `ascode-gui` |
-| Debug adapter protocol, notebooks, chat | planned | — |
+| AI agent panel (chat, streaming, tool approvals, auto-approve) | done | `ascode-ai`, `ascode-gui` |
+| Headless agent (`ascode ai "prompt" [dir]`) | done | `ascode-ai`, `ascode-cli` |
+| Debug adapter protocol, notebooks | planned | — |
 
 ## Platform services
 

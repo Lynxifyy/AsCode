@@ -68,6 +68,30 @@ Recommended and Walkthroughs. Dark and light themes follow the VS Code palettes,
 and the launcher icon is generated from the same mark by
 `android/tools/make_icon.py` (legacy densities plus an adaptive icon).
 
+## The AI agent
+
+AsCode has its own agent rather than a chat window bolted onto an editor. Set a
+provider and it can read, search and change the workspace, with approvals before
+anything destructive:
+
+```sh
+export ASCODE_AI_API_KEY=...        # or ai.apiKey in settings.json
+export ASCODE_AI_BASE_URL=...       # any OpenAI-compatible server
+ascode ai "why is the parser test failing?"
+```
+
+In the workbench, `AI: Toggle Agent Panel` (Ctrl+Alt+I) opens the transcript,
+streams answers as they arrive, and shows each tool call with **Allow** /
+**Deny**. `AI: Explain Selection`, `AI: Fix Selection` and `AI: Write Tests`
+start from the selection. `AI: Suggest Inline Completion` paints ghost text after
+the caret (Tab accepts, Escape dismisses); `ai.inlineSuggestions: true` asks on
+idle.
+
+The agent never leaves the workspace: paths are normalized and confined, and
+only `read`, `ls`, `glob` and `grep` run without asking. See
+[docs/ai.md](docs/ai.md) for the architecture, the request shapes and the safety
+model.
+
 ## Extensions
 
 Extension packages install from a `.vsix`, the same file the VS Code

@@ -19,3 +19,4 @@ ascode-config = { path = "../ascode-config" }
 ascode-workspace = { path = "../ascode-workspace" }
 ascode-platform = { path = "../ascode-platform" }
 ascode-ext = { path = "../ascode-ext" }
+ascode-ai = { path = "../ascode-ai" }

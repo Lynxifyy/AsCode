@@ -4,6 +4,7 @@
 //! what keeps both targets at feature parity.
 
 mod accounts;
+mod ai;
 mod chrome;
 mod clipboard;
 mod completion;
@@ -770,6 +771,21 @@ impl eframe::App for StartupFailure {
     }
 }
 
+/// The prompt a quick action builds from the current selection.
+#[derive(Clone, Copy)]
+enum AiAsk {
+    Explain,
+    Fix,
+    Tests,
+}
+
+/// Host part of the provider URL, which is what the panel header shows.
+fn ai_provider_label(config: &ascode_ai::ProviderConfig) -> String {
+    let url = config.base_url.trim();
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    without_scheme.split('/').next().unwrap_or(url).to_string()
+}
+
 /// Open a URL in the system browser.
 fn open_url(url: &str) -> bool {
     #[cfg(target_os = "android")]
@@ -1320,6 +1336,14 @@ pub struct EditorApp {
     diff_tab: Option<scm::DiffTab>,
     /// The three-way merge editor, when one is open.
     merge_tab: Option<merge::MergeTab>,
+    /// Chat panel state and the provider it talks to.
+    ai: ai::AiState,
+    ai_config: ascode_ai::ProviderConfig,
+    ghost: Option<ai::Ghost>,
+    ghost_rx: Option<std::sync::mpsc::Receiver<String>>,
+    /// The caret a suggestion was last asked for, so idle frames do not ask
+    /// again.
+    ghost_asked_for: Option<usize>,
     show_diff: bool,
     lsp: lsp::LspManager,
     lsp_dirty: bool,
@@ -1530,6 +1554,22 @@ impl EditorApp {
         };
         let events = ascode_platform::EventBus::new();
         let event_rx = events.subscribe();
+        let mut ai_config = ascode_ai::ProviderConfig::from_env();
+        if let Some(model) = settings.get_str("ai.model") {
+            if !model.trim().is_empty() {
+                ai_config.model = model.trim().to_string();
+            }
+        }
+        if let Some(url) = settings.get_str("ai.baseUrl") {
+            if !url.trim().is_empty() {
+                ai_config.base_url = url.trim().to_string();
+            }
+        }
+        if let Some(key) = settings.get_str("ai.apiKey") {
+            if !key.trim().is_empty() {
+                ai_config.api_key = key.trim().to_string();
+            }
+        }
         let mut app = EditorApp {
             events,
             event_rx,
@@ -1620,6 +1660,11 @@ impl EditorApp {
             scm: scm::ScmState::new(&root),
             diff_tab: None,
             merge_tab: None,
+            ai: ai::AiState::new(ai_config.model.clone(), ai_provider_label(&ai_config)),
+            ai_config,
+            ghost: None,
+            ghost_rx: None,
+            ghost_asked_for: None,
             show_diff: false,
             lsp: lsp::LspManager::new(&root, &settings_for_lsp),
             lsp_dirty: false,
@@ -2048,6 +2093,13 @@ impl EditorApp {
             }
             "editor.action.formatDocument" => self.request_format(),
             "editor.emmet.expandAbbreviation" => self.expand_emmet(),
+            "ai.chat" => {
+                self.ai.open = !self.ai.open;
+            }
+            "ai.explain" => self.ai_ask(AiAsk::Explain),
+            "ai.fix" => self.ai_ask(AiAsk::Fix),
+            "ai.tests" => self.ai_ask(AiAsk::Tests),
+            "ai.inlineSuggestion" => self.request_inline_suggestion(),
             "editor.action.addCursorsToLineEnds" => self.add_cursors_to_line_ends(),
             "merge.openMergeEditor" => {
                 let index = self.active;
@@ -4165,6 +4217,267 @@ impl EditorApp {
 
     /// Background work: sign-in polling, test output, and repaints while
     /// either is in flight.
+    /// The selected text of the active document, if there is a selection.
+    fn selection_text(&self) -> Option<String> {
+        let doc = self.open.get(self.active)?;
+        let selection = doc.buffer.cursors().primary();
+        if selection.is_empty() {
+            return None;
+        }
+        let a = caret_of(
+            &doc.text,
+            selection.start().line,
+            selection.start().character,
+        );
+        let b = caret_of(&doc.text, selection.end().line, selection.end().character);
+        let (from, to) = (byte_of(&doc.text, a.min(b)), byte_of(&doc.text, a.max(b)));
+        doc.text.get(from..to).map(|text| text.to_string())
+    }
+
+    /// Build a prompt for a quick action and run it.
+    fn ai_ask(&mut self, kind: AiAsk) {
+        self.ai.open = true;
+        let selection = self.selection_text().unwrap_or_default();
+        let prompt = match (kind, selection.trim()) {
+            (AiAsk::Explain, "") => "Explain the file I have open.".to_string(),
+            (AiAsk::Explain, code) => format!("Explain this selection:\n```\n{code}\n```"),
+            (AiAsk::Fix, "") => "Find and fix the problems in the file I have open.".to_string(),
+            (AiAsk::Fix, code) => {
+                format!("Find and fix the problems in this selection:\n```\n{code}\n```")
+            }
+            (AiAsk::Tests, "") => "Write tests for the code in the file I have open.".to_string(),
+            (AiAsk::Tests, code) => format!("Write tests for this selection:\n```\n{code}\n```"),
+        };
+        let prompt = match self.open.get(self.active) {
+            Some(doc) => format!(
+                "{prompt}\n\nThe file is {}. Use the tools to read it before answering.",
+                doc.path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&doc.path)
+                    .display()
+            ),
+            None => prompt,
+        };
+        self.ai_send(prompt);
+    }
+
+    /// Start one agent turn on a worker thread.
+    fn ai_send(&mut self, prompt: String) {
+        let text = prompt.trim().to_string();
+        if text.is_empty() || (self.ai.busy && self.ai.pending.is_none()) {
+            return;
+        }
+        self.ai.open = true;
+        self.ai.error = None;
+        if !self.ai_config.configured() {
+            self.notify("Set ASCODE_AI_API_KEY (or point ai.baseUrl at a local server) first");
+            return;
+        }
+        self.ai.push_user(&text);
+        self.ai.busy = true;
+        self.ai.phase = "thinking".to_string();
+        self.ai.input.clear();
+        self.ai.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = self.ai.cancel.clone();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (decision_tx, decision_rx) = std::sync::mpsc::channel();
+        self.ai.events = Some(event_rx);
+        self.ai.decision = Some(decision_tx);
+        let client = ascode_ai::Client::new(self.ai_config.clone());
+        let root = self.root.clone();
+        let auto = self.ai.auto_approve;
+        let extra = self
+            .open
+            .get(self.active)
+            .map(|doc| {
+                format!(
+                    "The user has {} open in the editor.",
+                    doc.path.strip_prefix(&root).unwrap_or(&doc.path).display()
+                )
+            })
+            .unwrap_or_default();
+        let spawned = std::thread::Builder::new()
+            .name("ascode-ai".into())
+            .spawn(move || {
+                let mut agent = ascode_ai::Agent::new(client, root).with_system_extra(&extra);
+                let mut approve = |_call: &ascode_ai::ToolCall| {
+                    if auto {
+                        return ascode_ai::Approval::Allow;
+                    }
+                    match decision_rx.recv_timeout(std::time::Duration::from_secs(600)) {
+                        Ok(true) => ascode_ai::Approval::Allow,
+                        _ => ascode_ai::Approval::Deny,
+                    }
+                };
+                let _ = agent.run_turn(
+                    &text,
+                    &cancel,
+                    &mut |event| {
+                        let _ = event_tx.send(event);
+                    },
+                    &mut approve,
+                );
+            });
+        if let Err(error) = spawned {
+            self.ai.busy = false;
+            self.ai.events = None;
+            self.ai.decision = None;
+            self.notify(format!("Cannot start the agent thread: {error}"));
+        }
+    }
+
+    /// Ask the provider for one fill-in-the-middle suggestion at the caret.
+    fn request_inline_suggestion(&mut self) {
+        if !self.ai_config.configured() {
+            self.notify("Set ASCODE_AI_API_KEY (or point ai.baseUrl at a local server) first");
+            return;
+        }
+        let Some(doc) = self.open.get(self.active) else {
+            return;
+        };
+        let caret = self.caret_char;
+        let byte = byte_of(&doc.text, caret);
+        let before: String = doc.text[..byte].chars().rev().take(2_000).collect();
+        let prompt: String = before.chars().rev().collect();
+        let suffix: String = doc.text[byte..].chars().take(500).collect();
+        let client = ascode_ai::Client::new(self.ai_config.clone());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ghost_rx = Some(rx);
+        self.ghost_asked_for = Some(caret);
+        let spawned = std::thread::Builder::new()
+            .name("ascode-ai-ghost".into())
+            .spawn(move || {
+                if let Ok(text) = client.complete(&prompt, &suffix, &cancel) {
+                    let _ = tx.send(text);
+                }
+            });
+        if spawned.is_err() {
+            self.ghost_rx = None;
+        }
+    }
+
+    /// Collect a suggestion without blocking the frame, and ask for one on
+    /// idle when the setting is on.
+    fn poll_inline_suggestion(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.ghost_rx.take() {
+            match rx.try_recv() {
+                Ok(text) => {
+                    let text = text.trim_end_matches(['\n', ' ']).to_string();
+                    if !text.trim().is_empty() {
+                        let at = self.caret_char;
+                        self.ghost = Some(ai::Ghost { text, at });
+                    }
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ghost_rx = Some(rx);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        let enabled = self
+            .settings
+            .get_bool("ai.inlineSuggestions")
+            .unwrap_or(false);
+        if !enabled || self.ghost.is_some() || self.ghost_rx.is_some() {
+            return;
+        }
+        if self.ghost_asked_for == Some(self.caret_char) {
+            return;
+        }
+        let idle = self
+            .lsp_change_at
+            .map(|when| when.elapsed() > std::time::Duration::from_millis(800))
+            .unwrap_or(false);
+        if idle && !self.ai_config.configured() {
+            return;
+        }
+        if idle {
+            self.request_inline_suggestion();
+        }
+    }
+
+    /// Insert the ghost suggestion at the caret as one undoable edit.
+    fn accept_ghost(&mut self) {
+        let Some(ghost) = self.ghost.take() else {
+            return;
+        };
+        let index = self.active;
+        let caret = self.caret_char;
+        let Some(doc) = self.open.get_mut(index) else {
+            return;
+        };
+        let byte = byte_of(&doc.text, caret);
+        let at = doc.buffer.position_at(byte);
+        let edit = ascode_text::TextEdit::replace(Range::new(at, at), &ghost.text);
+        if doc.buffer.type_edits(vec![edit]).is_err() {
+            return;
+        }
+        self.after_buffer_edit(index);
+        self.caret_char = caret + ghost.text.chars().count();
+        self.pending_caret = Some(self.caret_char);
+        self.status = "Suggestion accepted".to_string();
+    }
+
+    /// Fold agent events into the panel without blocking the frame.
+    fn poll_ai(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.ai.events.take() else {
+            return;
+        };
+        let mut finished = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(
+                event,
+                ascode_ai::AgentEvent::Done | ascode_ai::AgentEvent::Error(_)
+            ) {
+                finished = true;
+            }
+            let auto = self.ai.auto_approve;
+            self.ai.apply(event);
+            if auto && self.ai.pending.is_some() {
+                self.ai.decide(true);
+            }
+        }
+        if finished {
+            ctx.request_repaint();
+        } else {
+            self.ai.events = Some(rx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+    }
+
+    /// The chat panel, when it is open.
+    fn ai_panel(&mut self, ctx: &egui::Context) {
+        if !self.ai.open {
+            return;
+        }
+        let colors = self.colors;
+        let configured = self.ai_config.configured();
+        let width = if self.narrow { 320.0 } else { 380.0 };
+        let mut action = ai::Action::None;
+        egui::SidePanel::right("ai-panel")
+            .resizable(true)
+            .default_width(width)
+            .min_width(240.0)
+            .max_width(560.0)
+            .frame(egui::Frame::NONE.fill(colors.side_bar))
+            .show(ctx, |ui| {
+                action = ai::view(ui, &mut self.ai, &colors, configured);
+            });
+        match action {
+            ai::Action::None => {}
+            ai::Action::Close => self.ai.open = false,
+            ai::Action::Send => {
+                let text = self.ai.input.clone();
+                self.ai_send(text);
+            }
+            ai::Action::Decide(allow) => self.ai.decide(allow),
+            ai::Action::Stop => self.ai.stop(),
+        }
+    }
+
     fn pump_background(&mut self, ctx: &egui::Context) {
         if let Some(outcome) = self.accounts.poll() {
             match outcome {
@@ -6004,6 +6317,9 @@ impl EditorApp {
                 .unwrap_or(false);
             self.toggle_fold_line(index, line, !unfold);
         }
+        if ai::ghost_stale(&self.ghost, self.caret_char) {
+            self.ghost = None;
+        }
         // Conflicts are resolved before the widget is built, so the rest of
         // this frame already draws the resolved text.
         let conflicts = self
@@ -6415,6 +6731,27 @@ impl EditorApp {
             .galley
             .pos_from_cursor(egui::text::CCursor::new(caret_index))
             .translate(output.galley_pos.to_vec2());
+        if let Some(ghost) = self.ghost.as_ref() {
+            {
+                if let Some(first) = ghost.text.lines().next() {
+                    if !first.trim().is_empty() {
+                        let color = egui::Color32::from_rgba_unmultiplied(
+                            self.colors.muted.r(),
+                            self.colors.muted.g(),
+                            self.colors.muted.b(),
+                            170,
+                        );
+                        ui.painter().with_clip_rect(output.text_clip_rect).text(
+                            caret_rect.left_top(),
+                            egui::Align2::LEFT_TOP,
+                            first,
+                            egui::FontId::monospace(font_size),
+                            color,
+                        );
+                    }
+                }
+            }
+        }
         if active {
             let painter = ui.painter();
             // The current line, like VS Code's `editor.lineHighlightBorder`.
@@ -6476,6 +6813,7 @@ impl EditorApp {
         }
 
         if edited {
+            self.ghost = None;
             self.needs_job = true;
             self.text_changed = true;
             self.lsp_dirty = true;
@@ -6502,6 +6840,7 @@ impl EditorApp {
                     // character would undo on its own.
                     if !edited && head != self.caret_char {
                         doc.buffer.break_undo_group();
+                        self.ghost = None;
                     }
                     self.caret_char = head;
                 }
@@ -6571,6 +6910,27 @@ impl EditorApp {
         let tab_size = self.settings.tab_size() as u32;
         let use_spaces = self.settings.insert_spaces();
         let caret = self.caret_char;
+
+        // A ghost suggestion owns Tab and Escape before the popup and the
+        // snippet session see them.
+        if self.ghost.is_some() {
+            let mut take = false;
+            let mut drop = false;
+            ctx.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                    take = true;
+                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    drop = true;
+                }
+            });
+            if take {
+                self.accept_ghost();
+                return;
+            }
+            if drop {
+                self.ghost = None;
+            }
+        }
 
         if let Some(index) = self.pending_accept.take() {
             self.apply_completion(index);
@@ -9085,6 +9445,8 @@ impl eframe::App for EditorApp {
         self.pump_background(ctx);
         self.handle_shortcuts(ctx);
         self.pump_language_servers(ctx);
+        self.poll_ai(ctx);
+        self.poll_inline_suggestion(ctx);
         self.editor_keys(ctx);
         // A phone fits one pane: the explorer is drawn full width, which would
         // leave the panel zero wide, so opening the panel dismisses it.
@@ -9100,6 +9462,7 @@ impl eframe::App for EditorApp {
         self.tab_strip(ctx);
         self.breadcrumbs(ctx);
         self.editor(ctx);
+        self.ai_panel(ctx);
         self.reveal_caret = false;
         self.palette_window(ctx);
         self.signature_popup(ctx);

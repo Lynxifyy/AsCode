@@ -39,6 +39,10 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
         },
         "tree" => tree(args.get(1).map(Path::new).unwrap_or(Path::new("."))),
         "status" => status(args.get(1).map(Path::new).unwrap_or(Path::new("."))),
+        "ai" => match args.get(1) {
+            Some(prompt) => ai(prompt, args.get(2).map(Path::new).unwrap_or(Path::new("."))),
+            None => usage("ai <prompt> [path]"),
+        },
         "info" => match args.get(1) {
             Some(path) => info(Path::new(path)),
             None => usage("info <file>"),
@@ -155,6 +159,7 @@ fn print_help() {
          search <query> [dir] literal search across a tree\n  \
          tree [dir]           print the file tree\n  \
          status [dir]         git status summary\n  \
+         ai <prompt> [dir]    run the AI agent on a workspace (needs a provider)\n  \
          info <file>          document statistics\n  \
          bench                run the buffer benchmark\n  \
          ext list             list installed extensions\n  \
@@ -163,6 +168,66 @@ fn print_help() {
          version              print version",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// Run one agent turn in the terminal. Deltas stream to stdout, tool activity
+/// goes to stderr so `ascode ai ... > patch.md` stays clean, and a destructive
+/// tool waits for `y`/`n` on stdin unless `a` was given.
+fn ai(prompt: &str, root: &Path) -> i32 {
+    use std::io::Write;
+    let config = ascode_ai::ProviderConfig::from_env();
+    if !config.configured() {
+        eprintln!(
+            "no provider configured: set ASCODE_AI_API_KEY (and optionally \
+             ASCODE_AI_BASE_URL, ASCODE_AI_MODEL)"
+        );
+        return 2;
+    }
+    let mut agent = ascode_ai::Agent::new(ascode_ai::Client::new(config), root);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut approved_all = false;
+    let result = agent.run_turn(
+        prompt,
+        &cancel,
+        &mut |event| match event {
+            ascode_ai::AgentEvent::Delta(text) => {
+                print!("{text}");
+                let _ = std::io::stdout().flush();
+            }
+            ascode_ai::AgentEvent::ToolDone { call, outcome } => {
+                eprintln!(
+                    "\n[{} {}]",
+                    call.name,
+                    if outcome.error { "failed" } else { "ok" }
+                );
+            }
+            ascode_ai::AgentEvent::Error(message) => eprintln!("\n! {message}"),
+            _ => {}
+        },
+        &mut |call| {
+            if approved_all {
+                return ascode_ai::Approval::Allow;
+            }
+            eprint!("\nallow `{}` with {}? [y/N/a] ", call.name, call.arguments);
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_err() {
+                return ascode_ai::Approval::Deny;
+            }
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => ascode_ai::Approval::Allow,
+                "a" | "all" => {
+                    approved_all = true;
+                    ascode_ai::Approval::Allow
+                }
+                _ => ascode_ai::Approval::Deny,
+            }
+        },
+    );
+    match result {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
 }
 
 fn read_document(path: &Path) -> Result<String, String> {

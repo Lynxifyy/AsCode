@@ -1,0 +1,15 @@
+[package]
+name = "ascode-ai"
+description = "AI backend: OpenAI-compatible client, workspace tools and the agent loop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Lynxifyy <Lynxifyy@proton.me>"]
+repository = "https://github.com/Lynxifyy/AsCode"
+
+[dependencies]
+ascode-workspace = { path = "../ascode-workspace" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
