@@ -15,6 +15,14 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 pub const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "dist", "build"];
 
 pub fn is_ignored(path: &Path) -> bool {
+    // Atomic saves write `.<name>.tmp<pid>` beside the target; reacting to
+    // those would refresh the tree twice for every keystroke-free save.
+    if let Some(name) = path.file_name() {
+        let name = name.to_string_lossy();
+        if name.starts_with('.') && name.contains(".tmp") {
+            return true;
+        }
+    }
     path.components().any(|component| {
         let name = component.as_os_str().to_string_lossy();
         IGNORED_DIRS.contains(&name.as_ref())
@@ -119,6 +127,7 @@ mod tests {
         assert!(is_ignored(Path::new("/w/.git/index")));
         assert!(is_ignored(Path::new("/w/target/debug/app")));
         assert!(is_ignored(Path::new("/w/node_modules/left-pad/index.js")));
+        assert!(is_ignored(Path::new("/w/.main.rs.tmp4242")));
         assert!(!is_ignored(Path::new("/w/src/main.rs")));
     }
 

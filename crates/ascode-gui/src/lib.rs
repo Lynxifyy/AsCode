@@ -908,7 +908,12 @@ pub struct EditorApp {
     /// Files changed outside the editor reach the workbench through this bus.
     events: ascode_platform::EventBus,
     event_rx: std::sync::mpsc::Receiver<ascode_platform::WorkspaceEvent>,
-    watcher: Option<ascode_workspace::WorkspaceWatcher>,
+    /// One recursive watcher per workspace folder, so a multi-root workspace
+    /// sees external edits in every root and not only the first.
+    watchers: Vec<ascode_workspace::WorkspaceWatcher>,
+    /// Paths this process just wrote, with when. Events for them are our own
+    /// save, not an external edit.
+    recent_writes: Vec<(PathBuf, std::time::Instant)>,
     /// Set when the backend refused to watch, so we do not retry every frame.
     watch_failed: bool,
     /// Files that changed on disk while holding unsaved edits; the tab keeps
@@ -1200,7 +1205,8 @@ impl EditorApp {
         let mut app = EditorApp {
             events,
             event_rx,
-            watcher: None,
+            watchers: Vec::new(),
+            recent_writes: Vec::new(),
             watch_failed: false,
             stale_on_disk: Vec::new(),
             settings,
@@ -1360,19 +1366,31 @@ impl EditorApp {
         self.facts.project_opened = true;
     }
 
-    /// Watch the workspace root so changes made outside the editor show up.
+    /// Watch every workspace folder so changes made outside the editor show up.
     fn watch_workspace(&mut self) {
-        match ascode_workspace::WorkspaceWatcher::start(&self.root, self.events.clone()) {
-            Ok(watcher) => {
-                self.watcher = Some(watcher);
-                self.watch_failed = false;
-            }
-            Err(error) => {
-                self.watcher = None;
-                self.watch_failed = true;
-                self.status = format!("File watching unavailable: {error}");
+        let mut roots: Vec<PathBuf> = self.folders.iter().map(|folder| folder.path.clone()).collect();
+        if roots.is_empty() && !self.root.as_os_str().is_empty() {
+            roots.push(self.root.clone());
+        }
+        roots.dedup();
+        let mut unique: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            if !unique.contains(&root) {
+                unique.push(root);
             }
         }
+        self.watchers.clear();
+        let mut failed = 0;
+        for root in unique {
+            match ascode_workspace::WorkspaceWatcher::start(&root, self.events.clone()) {
+                Ok(watcher) => self.watchers.push(watcher),
+                Err(error) => {
+                    failed += 1;
+                    self.status = format!("File watching unavailable for {}: {error}", root.display());
+                }
+            }
+        }
+        self.watch_failed = failed > 0 && self.watchers.is_empty();
     }
 
     /// Drain watcher and bus events, then bring the tree and open documents up
@@ -1380,11 +1398,13 @@ impl EditorApp {
     fn pump_file_events(&mut self) {
         // Workspaces opened from the command line never pass through
         // `apply_workspace`, so the first frame starts their watcher.
-        if self.watcher.is_none() && !self.watch_failed && !self.root.as_os_str().is_empty() {
+        if self.watchers.is_empty() && !self.watch_failed && !self.root.as_os_str().is_empty() {
             self.watch_workspace();
         }
+        self.recent_writes
+            .retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(2));
         let mut events = Vec::new();
-        if let Some(watcher) = self.watcher.as_mut() {
+        for watcher in self.watchers.iter_mut() {
             watcher.pump();
         }
         while let Ok(event) = self.event_rx.try_recv() {
@@ -1400,8 +1420,23 @@ impl EditorApp {
         let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
         for event in events {
             match event {
-                ascode_platform::WorkspaceEvent::Created(path)
-                | ascode_platform::WorkspaceEvent::Changed(path) => {
+                ascode_platform::WorkspaceEvent::Created(path) => {
+                    tree_changed = true;
+                    if self.open.iter().any(|doc| doc.path == path) {
+                        reloaded.push(path);
+                    }
+                }
+                ascode_platform::WorkspaceEvent::Changed(path) => {
+                    // A save from this workbench arrives here too; the buffer
+                    // is already the file, so skip the reload and tree rescan.
+                    if let Some(index) = self
+                        .recent_writes
+                        .iter()
+                        .position(|(written, _)| written == &path)
+                    {
+                        self.recent_writes.swap_remove(index);
+                        continue;
+                    }
                     tree_changed = true;
                     if self.open.iter().any(|doc| doc.path == path) {
                         reloaded.push(path);
@@ -1612,6 +1647,8 @@ impl EditorApp {
                 let path = doc.path.clone();
                 self.tabs.mark_dirty(&path_to_uri(&path), false);
                 self.stale_on_disk.retain(|stale| stale != &path);
+                self.recent_writes
+                    .push((path.clone(), std::time::Instant::now()));
                 saved = Some(path);
             }
             Err(error) => {
@@ -3458,6 +3495,7 @@ impl EditorApp {
                 if self.folders.len() > 1 && index < self.folders.len() {
                     let removed = self.folders.remove(index);
                     self.refresh_tree();
+                    self.watch_workspace();
                     self.project_view.refresh(&self.folders.clone());
                     self.notify(format!("Removed {} from the workspace", removed.name));
                 }
@@ -7578,6 +7616,7 @@ impl EditorApp {
         }
         self.folders.push(ascode_workspace::Folder::new(path));
         self.refresh_tree();
+        self.watch_workspace();
         self.project_view.refresh(&self.folders);
         self.notify(format!("Added {} to the workspace", path.display()));
     }
@@ -8042,7 +8081,7 @@ fn save_settings(settings: &Settings) {
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_file_events();
-        if self.watcher.is_some() {
+        if !self.watchers.is_empty() {
             // Disk changes cannot wake egui by themselves; poll while idle.
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
