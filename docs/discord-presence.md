@@ -99,7 +99,7 @@ protocol is one JSON object per line, so the bridge can be reimplemented in any
 language:
 
 ```text
--> {"op":"hello","client":"ascode/0.3.0"}
+-> {"op":"hello","client":"ascode/0.4.0"}
 <- {"ok":true}
 -> {"op":"activity","activity":{…}}
 <- {"ok":true}

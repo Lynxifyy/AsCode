@@ -3,7 +3,7 @@
 Legend: **done** = implemented and unit-tested in Rust; **partial** = core
 model exists, UI or integration incomplete; **planned** = not started.
 
-Upstream reference: `microsoft/vscode` @ `cf03ec84`. Upstream line counts come
+Upstream reference: `microsoft/vscode` @ `1f08f966`. Upstream line counts come
 from `cargo xtask parity`.
 
 ## Editor
@@ -58,6 +58,7 @@ from `cargo xtask parity`.
 | Git gutter and overview-ruler change markers | done | `ascode-scm::gutter`, `ascode-gui` |
 | AI agent panel (chat, streaming, tool approvals, auto-approve) | done | `ascode-ai`, `ascode-gui` |
 | Headless agent (`ascode ai "prompt" [dir]`) | done | `ascode-ai`, `ascode-cli` |
+| Discord Rich Presence (IPC on desktop, TCP bridge for Android, privacy rules, status-bar pause) | done | `ascode-presence`, `ascode-gui` |
 | Debug adapter protocol, notebooks | planned | — |
 
 ## Platform services
@@ -91,31 +92,31 @@ Measured with `cargo xtask parity` (regenerate the table below with
 
 | Area | Upstream LOC | AsCode Rust LOC | Ratio |
 |---|---:|---:|---:|
-| `src/vs/base` | 184,020 | 4,591 | 2.49% |
-| `src/vs/editor` | 306,386 | 3,473 | 1.13% |
-| `src/vs/platform` | 1,264,441 | 6,930 | 0.55% |
-| `src/vs/workbench` | 2,606,017 | 28,646 | 1.10% |
-| **total** | **4,360,864** | **43,640** | **1.00%** |
+| `src/vs/base` | 187,313 | 4,591 | 2.45% |
+| `src/vs/editor` | 306,791 | 3,475 | 1.13% |
+| `src/vs/platform` | 1,274,840 | 9,359 | 0.73% |
+| `src/vs/workbench` | 2,634,961 | 32,159 | 1.22% |
+| **total** | **4,403,905** | **49,584** | **1.13%** |
 
 Every crate belongs to exactly one area, so no line is counted twice or
 dropped; `ascode-gui` (which carries both editor rendering and the workbench)
 is attributed to `workbench`. Tooling crates (`ascode-cli`, `ascode-testing`,
-1,220 lines) are excluded from the ratio and reported apart, for 44,860 lines
+1,356 lines) are excluded from the ratio and reported apart, for 50,940 lines
 across `crates/` in total. Earlier revisions of this
 table counted only `base`/`editor`/`platform` crates and showed 6,388 lines;
 the upstream column is unchanged because `reference/vscode` is not vendored.
 
-The upstream column was measured at `cf03ec84`. To regenerate both columns
+The upstream column was measured at `1f08f966`. To regenerate both columns
 against the real repository:
 
 ```sh
-git clone --filter=blob:none https://github.com/microsoft/vscode reference/vscode
-git -C reference/vscode checkout cf03ec84
+git clone --depth 1 https://github.com/microsoft/vscode reference/vscode
+git -C reference/vscode rev-parse --short HEAD   # record it in the line above
 cargo xtask parity --markdown
 ```
 
 `reference/` is in `.gitignore`, so the clone never reaches a commit.
 
 The 96.2% target applies to the *composition* of this repository (Rust versus
-other languages), which is currently 100%. Feature parity is the table above,
+other languages), which is currently 98.8%. Feature parity is the table above,
 and it is deliberately not expressed as a single percentage.

@@ -87,10 +87,17 @@ jobs:
             name="${build%%:*}"
             abis="${build#*:}"
             ABIS="$abis" OUT="target/android-$name" RELEASE=1 \
-              VERSION_NAME="$VERSION" VERSION_CODE="${VERSION_CODE:-4}" \
+              VERSION_NAME="$VERSION" VERSION_CODE="${VERSION_CODE:-5}" \
               ./scripts/build-apk.sh
             mv "target/android-$name/ascode-$VERSION.apk" "ascode-$VERSION-$name.apk"
           done
+          # The same tree once more as a debug build: debuggable, signed with a
+          # throwaway debug key. Testers can install it next to nothing, because
+          # it shares dev.ascode with the release APK.
+          ABIS="arm64-v8a x86_64" OUT="target/android-debug" RELEASE=0 \
+            VERSION_NAME="$VERSION" VERSION_CODE="${VERSION_CODE:-5}" \
+            ./scripts/build-apk.sh
+          mv target/android-debug/ascode-debug.apk "ascode-$VERSION-debug.apk"
           sha256sum ascode-*.apk > SHA256SUMS
           cat SHA256SUMS
 

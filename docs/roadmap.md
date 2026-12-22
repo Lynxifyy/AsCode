@@ -7,9 +7,9 @@ code-volume table, this file keeps the plan.
 
 | Measure | Value |
 |---|---:|
-| Rust in `crates/` | 42,342 lines |
-| Upstream `src/vs` + `extensions` | ~5.39M lines |
-| Mapped parity (`cargo xtask parity`) | 41,122 vs 4.36M = **0.94%** |
+| Rust in `crates/` | 50,940 lines |
+| Upstream `src/vs` + `extensions` | ~5.45M lines |
+| Mapped parity (`cargo xtask parity`) | 49,584 vs 4.40M = **1.13%** |
 
 `cargo xtask parity` used to map only `base`/`editor`/`platform`/`workbench`
 crates, missing `ascode-gui`, `ascode-scm` and `ascode-auth` - two thirds of the

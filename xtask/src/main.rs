@@ -156,6 +156,7 @@ const AREAS: &[(&str, &str, &[&str])] = &[
             "ascode-keymap",
             "ascode-workspace",
             "ascode-ext",
+            "ascode-ai",
         ],
     ),
 ];
