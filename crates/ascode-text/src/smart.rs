@@ -103,8 +103,9 @@ fn quote_pairs(chars: &[char]) -> Vec<(usize, usize)> {
     pairs
 }
 
-/// Candidate selections, smallest first.
-pub fn scopes(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+/// Candidate selections, smallest first. `end` is unused today: the ladder is
+/// anchored at `start` and the callers filter by the full selection.
+pub fn scopes(text: &str, start: usize, _end: usize) -> Vec<(usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
     let mut scopes = Vec::new();
     if let Some((word_start, word_end)) = word_bounds(&chars, start) {

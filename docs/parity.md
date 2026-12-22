@@ -17,7 +17,7 @@ from `cargo xtask parity`.
 | Syntax highlighting, 10 languages, 2 themes | done | `ascode-syntax` |
 | Find in file, replace | done | `ascode-text`, `ascode-gui` |
 | Folding, sticky scroll | planned | — |
-| Indent guides, bracket-pair highlight | done | `ascode-text::brackets`, `ascode-gui` |
+| Indent guides | done | `ascode-gui` |
 | Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
 | Smart select expand / shrink (word, brackets, quotes, line, document) | done | `ascode-text::smart`, `ascode-gui` |
 | Emmet HTML abbreviations (`>`, `+`, `.`, `#`, `[]`, `{}`, `*n`, `$`) | done | `ascode-syntax::emmet` |
