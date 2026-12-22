@@ -19,6 +19,7 @@ from `cargo xtask parity`.
 | Folding, sticky scroll | planned | — |
 | Indent guides, bracket-pair highlight | done | `ascode-text::brackets`, `ascode-gui` |
 | Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
+| Smart select expand / shrink (word, brackets, quotes, line, document) | done | `ascode-text::smart`, `ascode-gui` |
 | Emmet HTML abbreviations (`>`, `+`, `.`, `#`, `[]`, `{}`, `*n`, `$`) | done | `ascode-syntax::emmet` |
 | Inline and side-by-side diff views | done | `ascode-gui::scm` |
 | Hunk-level stage / unstage | done | `ascode-scm::apply_hunks`, `ascode-gui::scm` |

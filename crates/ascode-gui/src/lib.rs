@@ -1792,6 +1792,8 @@ impl EditorApp {
             }
             "editor.action.formatDocument" => self.request_format(),
             "editor.emmet.expandAbbreviation" => self.expand_emmet(),
+            "editor.action.smartSelect.expand" => self.smart_select(true),
+            "editor.action.smartSelect.shrink" => self.smart_select(false),
             "workbench.action.gotoSymbol" => self.request_symbols(),
             "workbench.action.showAllSymbols" => self.request_workspace_symbols(),
             "editor.action.quickFix" => self.request_code_actions(),
@@ -2159,6 +2161,34 @@ impl EditorApp {
             self.pending_selection = Some((anchor, active));
             self.cursor = position;
         }
+    }
+
+    /// Grow or shrink the primary selection by one syntactic scope.
+    fn smart_select(&mut self, expand: bool) {
+        let active = self.active;
+        let Some(doc) = self.open.get_mut(active) else {
+            return;
+        };
+        let primary = doc.buffer.cursors().primary();
+        let anchor = caret_of(&doc.text, primary.anchor.line, primary.anchor.character);
+        let head = caret_of(&doc.text, primary.active.line, primary.active.character);
+        let (start, end) = (anchor.min(head), anchor.max(head));
+        let next = if expand {
+            ascode_text::smart::expand(&doc.text, start, end)
+        } else {
+            ascode_text::smart::shrink(&doc.text, start, end)
+        };
+        let Some((start, end)) = next else {
+            return;
+        };
+        let anchor = doc.buffer.position_at(byte_of(&doc.text, start));
+        let head = doc.buffer.position_at(byte_of(&doc.text, end));
+        doc.buffer
+            .set_cursors(CursorSet::single(Selection::new(anchor, head)));
+        self.caret_char = end;
+        self.cursor = head;
+        self.pending_selection = Some((start, end));
+        self.needs_job = true;
     }
 
     /// Replace the Emmet abbreviation ending at the caret with its markup.

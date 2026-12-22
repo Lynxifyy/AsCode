@@ -315,6 +315,18 @@ pub fn default_commands() -> Registry {
             Some("Ctrl+/"),
         ),
         (
+            "editor.action.smartSelect.expand",
+            "Expand Selection",
+            "Selection",
+            Some("Shift+Alt+Right"),
+        ),
+        (
+            "editor.action.smartSelect.shrink",
+            "Shrink Selection",
+            "Selection",
+            Some("Shift+Alt+Left"),
+        ),
+        (
             "editor.emmet.expandAbbreviation",
             "Emmet: Expand Abbreviation",
             "Editor",

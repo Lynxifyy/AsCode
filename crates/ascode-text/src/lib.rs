@@ -11,6 +11,7 @@ mod edit;
 pub mod ops;
 mod rope;
 mod selection;
+pub mod smart;
 pub mod snippet;
 mod undo;
 
