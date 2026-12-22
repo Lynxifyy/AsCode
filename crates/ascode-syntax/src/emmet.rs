@@ -73,8 +73,10 @@ fn parse_group(chars: &[char], pos: &mut usize) -> Option<Vec<Node>> {
 
 fn parse_node(chars: &[char], pos: &mut usize) -> Option<Node> {
     let start = *pos;
-    let mut node = Node::default();
-    node.name = take_while(chars, pos, |c| c.is_ascii_alphanumeric() || c == '-');
+    let mut node = Node {
+        name: take_while(chars, pos, |c| c.is_ascii_alphanumeric() || c == '-'),
+        ..Node::default()
+    };
     loop {
         match chars.get(*pos) {
             Some('#') => {

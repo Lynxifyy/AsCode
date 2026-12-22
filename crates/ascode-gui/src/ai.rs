@@ -432,7 +432,7 @@ pub fn view(ui: &mut egui::Ui, ai: &mut AiState, colors: &Colors, configured: bo
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            let enabled = !ai.input.trim().is_empty() && (!ai.busy || ai.pending.is_some());
+            let enabled = !ai.input.trim().is_empty() && !ai.busy;
             if ui
                 .add_enabled(
                     enabled,
@@ -481,6 +481,35 @@ mod tests {
     use super::*;
     use ascode_ai::ToolOutcome;
     use serde_json::json;
+
+    #[test]
+    fn the_panel_draws_in_a_headless_context() {
+        let ctx = egui::Context::default();
+        let colors = Colors::dark();
+        let mut ai = AiState::new("model".into(), "host".into());
+        ai.push_user("hi");
+        ai.apply(AgentEvent::Assistant {
+            text: "Looking.".into(),
+            tool_calls: vec![ToolCall::new("read", json!({"file_path": "a.rs"}))],
+        });
+        ai.apply(AgentEvent::ToolDone {
+            call: ToolCall::new("read", json!({"file_path": "a.rs"})),
+            outcome: ToolOutcome::ok("fn main() {}"),
+        });
+        ai.pending = Some(PendingTool {
+            call: ToolCall::new("bash", json!({"command": "ls"})),
+        });
+        ai.prompt_tokens = 12;
+        ai.completion_tokens = 3;
+        for configured in [false, true] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::SidePanel::right("ai-test").show(ctx, |ui| {
+                    let action = view(ui, &mut ai, &colors, configured);
+                    assert!(matches!(action, Action::None));
+                });
+            });
+        }
+    }
 
     #[test]
     fn ghost_text_is_only_current_for_its_caret() {
@@ -545,7 +574,7 @@ mod tests {
             call: ToolCall::new("bash", json!({"command": "ls"})),
         });
         ai.decide(true);
-        assert_eq!(rx.recv().unwrap(), true);
+        assert!(rx.recv().unwrap());
         assert!(ai.pending.is_none());
         assert!(ai.decision.is_none());
     }

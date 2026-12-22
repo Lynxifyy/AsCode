@@ -5,6 +5,7 @@
 //! escapes it is refused before a file is touched. Tools that change the disk or
 //! run a command are marked sensitive so the UI can ask first.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -423,7 +424,7 @@ fn glob(root: &Path, call: &ToolCall) -> ToolOutcome {
     };
     let mut found: Vec<(u128, PathBuf)> = Vec::new();
     collect_matches(&base, &base, &pattern, &mut found, 0);
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|(modified, _)| Reverse(*modified));
     let mut out = String::new();
     for (_, path) in found.iter().take(200) {
         out.push_str(&format!(
@@ -661,7 +662,7 @@ pub fn language_hints(root: &Path) -> String {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     collect_languages(root, 0, &mut counts);
     let mut pairs: Vec<(&str, usize)> = counts.into_iter().collect();
-    pairs.sort_by(|a, b| b.1.cmp(&a.1));
+    pairs.sort_by_key(|(_, count)| Reverse(*count));
     pairs
         .iter()
         .take(6)

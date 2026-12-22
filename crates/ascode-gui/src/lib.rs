@@ -4264,7 +4264,9 @@ impl EditorApp {
     /// Start one agent turn on a worker thread.
     fn ai_send(&mut self, prompt: String) {
         let text = prompt.trim().to_string();
-        if text.is_empty() || (self.ai.busy && self.ai.pending.is_none()) {
+        // One turn at a time: a second worker would orphan the first one's
+        // channels while it waits for an approval that can no longer arrive.
+        if text.is_empty() || self.ai.busy {
             return;
         }
         self.ai.open = true;
