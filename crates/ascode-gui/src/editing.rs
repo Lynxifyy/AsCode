@@ -216,6 +216,32 @@ pub struct TypedEdit {
     pub text: String,
 }
 
+/// Typing an opener over a selection wraps the selection instead of replacing
+/// it: `(foo)` for `foo` with `(`, `"foo"` with `"`. Returns the replacement
+/// edit and the selection to leave behind (the wrapped text, still selected).
+pub fn surround_selection(
+    text: &str,
+    start: usize,
+    end: usize,
+    open: char,
+) -> Option<(TypedEdit, (usize, usize))> {
+    let close = closing_for(open)?;
+    let chars: Vec<char> = text.chars().collect();
+    let (start, end) = (start.min(chars.len()), end.min(chars.len()));
+    if start >= end {
+        return None;
+    }
+    let selected: String = chars[start..end].iter().collect();
+    Some((
+        TypedEdit {
+            start,
+            end,
+            text: format!("{open}{selected}{close}"),
+        },
+        (start + 1, end + 1),
+    ))
+}
+
 /// Type `typed` at every cursor at once.
 ///
 /// Returns the edits to apply (sorted by position) and the caret each cursor
@@ -763,6 +789,24 @@ mod tests {
             out = type_into(&out.text, out.caret, &[c], false, 4, true);
         }
         out
+    }
+
+    #[test]
+    fn an_opener_wraps_the_selection() {
+        let (edit, selection) = surround_selection("hello world", 6, 11, '(').expect("pair");
+        assert_eq!(edit.start, 6);
+        assert_eq!(edit.end, 11);
+        assert_eq!(edit.text, "(world)");
+        assert_eq!(selection, (7, 12));
+        let (edit, _) = surround_selection("say hi", 0, 3, '"').expect("quotes");
+        assert_eq!(edit.text, "\"say\"");
+    }
+
+    #[test]
+    fn a_closer_or_a_caret_does_not_wrap() {
+        assert_eq!(surround_selection("abc", 0, 2, ')'), None);
+        assert_eq!(surround_selection("abc", 2, 2, '('), None);
+        assert_eq!(surround_selection("abc", 0, 3, 'x'), None);
     }
 
     #[test]

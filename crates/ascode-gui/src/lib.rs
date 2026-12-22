@@ -2130,6 +2130,46 @@ impl EditorApp {
         }
     }
 
+    /// Typing an opener over a selection wraps it instead of replacing it.
+    fn wrap_selection(&mut self, active: usize, open: char) -> bool {
+        let Some(doc) = self.open.get_mut(active) else {
+            return false;
+        };
+        if doc.buffer.cursors().len() != 1 {
+            return false;
+        }
+        let primary = doc.buffer.cursors().primary();
+        let start = caret_of(&doc.text, primary.start().line, primary.start().character);
+        let end = caret_of(&doc.text, primary.end().line, primary.end().character);
+        let Some((edit, selection)) = editing::surround_selection(&doc.text, start, end, open)
+        else {
+            return false;
+        };
+        let range = Range::new(
+            doc.buffer.position_at(byte_of(&doc.text, edit.start)),
+            doc.buffer.position_at(byte_of(&doc.text, edit.end)),
+        );
+        if doc
+            .buffer
+            .type_edits(vec![ascode_text::TextEdit::replace(range, &edit.text)])
+            .is_err()
+        {
+            return false;
+        }
+        self.after_buffer_edit(active);
+        let Some(doc) = self.open.get_mut(active) else {
+            return true;
+        };
+        let anchor = doc.buffer.position_at(byte_of(&doc.text, selection.0));
+        let head = doc.buffer.position_at(byte_of(&doc.text, selection.1));
+        doc.buffer
+            .set_cursors(CursorSet::single(Selection::new(anchor, head)));
+        self.caret_char = selection.1;
+        self.cursor = head;
+        self.pending_selection = Some(selection);
+        true
+    }
+
     /// Grow or shrink the primary selection by one syntactic scope.
     fn smart_select(&mut self, expand: bool) {
         let active = self.active;
@@ -5931,6 +5971,14 @@ impl EditorApp {
 
         if let Some(forward) = delete {
             self.delete_at_cursors(active, forward);
+            return;
+        }
+        if !multi
+            && indent == 0
+            && !enter
+            && typed.len() == 1
+            && self.wrap_selection(active, typed[0])
+        {
             return;
         }
 

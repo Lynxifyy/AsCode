@@ -18,6 +18,7 @@ from `cargo xtask parity`.
 | Find in file, replace | done | `ascode-text`, `ascode-gui` |
 | Folding, sticky scroll | planned | — |
 | Indent guides | done | `ascode-gui` |
+| Auto-closing pairs, type-over, wrap selection | done | `ascode-gui::editing` |
 | Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
 | Smart select expand / shrink (word, brackets, quotes, line, document) | done | `ascode-text::smart`, `ascode-gui` |
 | Emmet HTML abbreviations (`>`, `+`, `.`, `#`, `[]`, `{}`, `*n`, `$`) | done | `ascode-syntax::emmet` |
