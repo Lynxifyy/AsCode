@@ -20,12 +20,15 @@ from `cargo xtask parity`.
 | Sticky scroll (indentation scopes) | done | `ascode-gui::editing` |
 | Indent guides | done | `ascode-gui` |
 | Auto-closing pairs, type-over, wrap selection | done | `ascode-gui::editing` |
+| Column cursors (add cursor up/down, cursors to line ends) | done | `ascode-text::ops` |
+| Box selection by mouse drag | missing (needs a custom text widget) | — |
 | Snippets with tabstops, placeholders and choices | done | `ascode-text::snippet`, `ascode-gui` |
 | Smart select expand / shrink (word, brackets, quotes, line, document) | done | `ascode-text::smart`, `ascode-gui` |
 | Emmet HTML abbreviations (`>`, `+`, `.`, `#`, `[]`, `{}`, `*n`, `$`) | done | `ascode-syntax::emmet` |
 | Inline and side-by-side diff views | done | `ascode-gui::scm` |
 | Hunk-level stage / unstage | done | `ascode-scm::apply_hunks`, `ascode-gui::scm` |
 | Merge conflict banner (accept current / incoming / both, diff3 base) | done | `ascode-scm::merge`, `ascode-gui` |
+| Two-sided merge editor (current/incoming panes, live result, apply) | done | `ascode-gui::merge` |
 | Minimap, decorations, hit-testing | partial (models) | `ascode-ui` |
 
 ## Workbench

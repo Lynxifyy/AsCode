@@ -11,6 +11,7 @@ mod editing;
 mod extensions;
 mod icons;
 mod lsp;
+mod merge;
 mod projects;
 mod run;
 mod scm;
@@ -1247,6 +1248,8 @@ pub struct EditorApp {
     recent: Vec<PathBuf>,
     scm: scm::ScmState,
     diff_tab: Option<scm::DiffTab>,
+    /// The three-way merge editor, when one is open.
+    merge_tab: Option<merge::MergeTab>,
     show_diff: bool,
     lsp: lsp::LspManager,
     lsp_dirty: bool,
@@ -1546,6 +1549,7 @@ impl EditorApp {
             recent,
             scm: scm::ScmState::new(&root),
             diff_tab: None,
+            merge_tab: None,
             show_diff: false,
             lsp: lsp::LspManager::new(&root, &settings_for_lsp),
             lsp_dirty: false,
@@ -1974,6 +1978,11 @@ impl EditorApp {
             }
             "editor.action.formatDocument" => self.request_format(),
             "editor.emmet.expandAbbreviation" => self.expand_emmet(),
+            "editor.action.addCursorsToLineEnds" => self.add_cursors_to_line_ends(),
+            "merge.openMergeEditor" => {
+                let index = self.active;
+                self.open_merge_editor(index);
+            }
             "editor.fold" => self.fold_at_caret(true),
             "editor.unfold" => self.fold_at_caret(false),
             "editor.foldAll" => self.fold_all(true),
@@ -2351,6 +2360,53 @@ impl EditorApp {
             self.pending_selection = Some((anchor, active));
             self.cursor = position;
         }
+    }
+
+    /// Open the three-way merge editor for a document that has conflicts.
+    fn open_merge_editor(&mut self, doc_index: usize) {
+        let Some(doc) = self.open.get(doc_index) else {
+            return;
+        };
+        if doc.conflicts.is_empty() {
+            self.notify("No merge conflicts in this file");
+            return;
+        }
+        let title = doc.title();
+        let tab = merge::MergeTab::new(title, doc.path.clone(), doc.text.clone());
+        let count = tab.conflicts.len();
+        self.merge_tab = Some(tab);
+        self.status = format!("Merge editor: {count} conflict(s)");
+    }
+
+    /// Write a resolved merge back into its document in one undoable edit.
+    fn apply_merge_result(&mut self, tab: merge::MergeTab, text: String) {
+        let Some(index) = self.open.iter().position(|doc| doc.path == tab.path) else {
+            self.notify("The merged file is no longer open");
+            return;
+        };
+        let live = self.open[index].text.clone();
+        let text = if live == tab.text {
+            text
+        } else {
+            // The file changed under the editor, so replay the choices onto
+            // what is there now instead of overwriting newer work.
+            let (fresh, unresolved) = ascode_scm::render(&live, &tab.choices);
+            if unresolved > 0 {
+                self.notify("The file changed while merging; resolve the rest again");
+                return;
+            }
+            fresh
+        };
+        let Some(doc) = self.open.get_mut(index) else {
+            return;
+        };
+        let end = doc.buffer.position_at(doc.text.len());
+        let edit = ascode_text::TextEdit::replace(Range::new(Position::ZERO, end), &text);
+        if doc.buffer.type_edits(vec![edit]).is_err() {
+            return;
+        }
+        self.after_buffer_edit(index);
+        self.status = "Merge result applied".to_string();
     }
 
     /// Replace one conflict with the chosen side (or both sides) in a single
@@ -5747,6 +5803,16 @@ impl EditorApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(colors.editor))
             .show(ctx, |ui| {
+                if let Some(mut tab) = self.merge_tab.take() {
+                    match merge::view(ui, &mut tab, &colors) {
+                        merge::Action::None => self.merge_tab = Some(tab),
+                        merge::Action::Close => {
+                            self.status = "Merge editor closed".to_string();
+                        }
+                        merge::Action::Apply(text) => self.apply_merge_result(tab, text),
+                    }
+                    return;
+                }
                 if self.show_diff {
                     if let Some(tab) = self.diff_tab.as_mut() {
                         diff_action = scm::diff_view(ui, tab, &colors);
@@ -5887,6 +5953,7 @@ impl EditorApp {
                 .unwrap_or(0);
             let warning = egui::Color32::from_rgb(0xCC, 0xA7, 0x00);
             let mut choice = None;
+            let mut open_merge = false;
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 ui.label(
@@ -5910,9 +5977,20 @@ impl EditorApp {
                         choice = Some((current, side));
                     }
                 }
+                if ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("Merge Editor…").size(10.0),
+                    ))
+                    .clicked()
+                {
+                    open_merge = true;
+                }
             });
             if let Some((conflict, side)) = choice {
                 self.resolve_conflict(index, conflict, side);
+            }
+            if open_merge {
+                self.open_merge_editor(index);
             }
         }
         let theme = self.theme.clone();
@@ -6607,6 +6685,24 @@ impl EditorApp {
         }
         doc.buffer.set_cursors(next);
         self.after_buffer_edit(active);
+    }
+
+    /// Shift+Alt+I: a cursor at the end of every selected line.
+    fn add_cursors_to_line_ends(&mut self) {
+        let Some(doc) = self.open.get_mut(self.active) else {
+            return;
+        };
+        let cursors = doc.buffer.cursors().clone();
+        let next = ops::line_end_cursors(&doc.buffer, &cursors);
+        if next == cursors {
+            return;
+        }
+        let primary = next.primary();
+        doc.buffer.set_cursors(next);
+        let active = caret_of(&doc.text, primary.active.line, primary.active.character);
+        self.caret_char = active;
+        self.pending_caret = Some(active);
+        self.cursor = primary.active;
     }
 
     /// Ctrl+Alt+Up/Down: one more cursor on the line above or below.

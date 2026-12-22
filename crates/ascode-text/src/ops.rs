@@ -209,6 +209,33 @@ pub fn add_cursor(buf: &TextBuffer, cursors: &CursorSet, delta: i32) -> CursorSe
     set
 }
 
+/// A cursor at the end of every line a selection touches, the keyboard form of
+/// a column selection. Existing cursors are kept.
+pub fn line_end_cursors(buf: &TextBuffer, cursors: &CursorSet) -> CursorSet {
+    let mut positions: Vec<Position> = Vec::new();
+    for selection in cursors.items() {
+        let first = selection.start().line;
+        let mut last = selection.end().line;
+        if !selection.is_empty() && selection.end().character == 0 && last > first {
+            last -= 1;
+        }
+        for line in first..=last {
+            let position = Position::new(line, buf.line_len_utf16(line));
+            if !positions.contains(&position) {
+                positions.push(position);
+            }
+        }
+    }
+    if positions.is_empty() {
+        return cursors.clone();
+    }
+    let primary = positions.len() - 1;
+    CursorSet::new(
+        positions.into_iter().map(Selection::cursor).collect(),
+        primary,
+    )
+}
+
 pub fn insert_at_cursors(buf: &mut TextBuffer, cursors: &CursorSet, text: &str) -> CursorSet {
     let edits: Vec<TextEdit> = cursors
         .items()
@@ -697,6 +724,26 @@ mod tests {
 
     fn cursor(line: u32, ch: u32) -> CursorSet {
         CursorSet::single(Selection::cursor(Position::new(line, ch)))
+    }
+
+    #[test]
+    fn line_end_cursors_follow_a_multi_line_selection() {
+        let buf = TextBuffer::new("one\ntwo\nthree");
+        let at = |set: &CursorSet, line: u32, character: u32| {
+            set.items()
+                .iter()
+                .any(|selection| selection.active == Position::new(line, character))
+        };
+        let selection = Selection::new(Position::new(0, 0), Position::new(1, 2));
+        let set = line_end_cursors(&buf, &CursorSet::single(selection));
+        assert!(at(&set, 0, 3));
+        assert!(at(&set, 1, 3));
+        assert!(!at(&set, 2, 5), "lines outside the selection stay alone");
+        // A selection that ends at column zero does not add the next line.
+        let selection = Selection::new(Position::new(0, 0), Position::new(1, 0));
+        let set = line_end_cursors(&buf, &CursorSet::single(selection));
+        assert_eq!(set.len(), 1);
+        assert!(at(&set, 0, 3));
     }
 
     #[test]

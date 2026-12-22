@@ -20,7 +20,7 @@ mod status;
 pub use blame::BlameLine;
 pub use diff::{Diff, DiffLine, DiffLineKind, FileDiff, Hunk};
 pub use gutter::{LineChange, LineDecoration};
-pub use merge::{conflicts, resolve, Conflict, Side};
+pub use merge::{conflict_at, conflicts, render, resolve, Choice, Conflict, Side};
 pub use status::{ChangeKind, FileChange, Status};
 
 use std::fmt;

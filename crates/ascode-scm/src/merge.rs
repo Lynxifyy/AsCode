@@ -5,6 +5,18 @@
 //! resolver replaces one conflict with the chosen lines and leaves the rest of
 //! the file byte for byte.
 
+/// Which side a merge editor keeps for one conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Choice {
+    /// Leave the markers in place.
+    #[default]
+    Unresolved,
+    Current,
+    Incoming,
+    /// Current lines followed by incoming lines.
+    Both,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     /// The lines under `<<<<<<<`: this branch.
@@ -128,6 +140,57 @@ pub fn resolve(text: &str, index: usize, side: Option<Side>) -> Option<String> {
     Some(out)
 }
 
+/// Apply `choices` to `text`, one per conflict. Unresolved conflicts keep their
+/// markers. Returns the result and how many conflicts are still open.
+pub fn render(text: &str, choices: &[Choice]) -> (String, usize) {
+    let conflicts = conflicts(text);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut unresolved = 0;
+    for (index, conflict) in conflicts.iter().enumerate() {
+        for line in &lines[cursor..conflict.start] {
+            out.push_str(line);
+        }
+        let choice = choices.get(index).copied().unwrap_or_default();
+        match choice {
+            Choice::Current => {
+                for line in &conflict.current {
+                    out.push_str(line);
+                }
+            }
+            Choice::Incoming => {
+                for line in &conflict.incoming {
+                    out.push_str(line);
+                }
+            }
+            Choice::Both => {
+                for line in conflict.current.iter().chain(conflict.incoming.iter()) {
+                    out.push_str(line);
+                }
+            }
+            Choice::Unresolved => {
+                unresolved += 1;
+                for line in &lines[conflict.start..=conflict.end] {
+                    out.push_str(line);
+                }
+            }
+        }
+        cursor = conflict.end + 1;
+    }
+    for line in &lines[cursor..] {
+        out.push_str(line);
+    }
+    (out, unresolved)
+}
+
+/// Index of the conflict a line belongs to, markers included.
+pub fn conflict_at(conflicts: &[Conflict], line: usize) -> Option<usize> {
+    conflicts
+        .iter()
+        .position(|conflict| conflict.start <= line && line <= conflict.end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +241,36 @@ mod tests {
         let text = "<<<<<<< HEAD\nours\n";
         assert!(conflicts(text).is_empty());
         assert_eq!(resolve(text, 0, Some(Side::Current)), None);
+    }
+
+    #[test]
+    fn render_keeps_markers_for_unresolved_conflicts() {
+        let text =
+            "<<<<<<< a\n1\n=======\n2\n>>>>>>> b\nmid\n<<<<<<< a\n3\n=======\n4\n>>>>>>> b\n";
+        let (out, open) = render(text, &[Choice::Current, Choice::Unresolved]);
+        assert_eq!(out, "1\nmid\n<<<<<<< a\n3\n=======\n4\n>>>>>>> b\n");
+        assert_eq!(open, 1);
+        let (out, open) = render(text, &[Choice::Both, Choice::Incoming]);
+        assert_eq!(out, "1\n2\nmid\n4\n");
+        assert_eq!(open, 0);
+    }
+
+    #[test]
+    fn render_without_choices_leaves_everything_alone() {
+        let text = "a\n<<<<<<< x\n1\n=======\n2\n>>>>>>> y\nb\n";
+        let (out, open) = render(text, &[]);
+        assert_eq!(out, text);
+        assert_eq!(open, 1);
+    }
+
+    #[test]
+    fn conflict_at_finds_the_block() {
+        let text = "a\n<<<<<<< x\n1\n=======\n2\n>>>>>>> y\nb\n";
+        let found = conflicts(text);
+        assert_eq!(conflict_at(&found, 0), None);
+        assert_eq!(conflict_at(&found, 3), Some(0));
+        assert_eq!(conflict_at(&found, 5), Some(0));
+        assert_eq!(conflict_at(&found, 7), None);
     }
 
     #[test]

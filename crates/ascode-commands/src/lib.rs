@@ -314,6 +314,12 @@ pub fn default_commands() -> Registry {
             "Editor",
             Some("Ctrl+/"),
         ),
+        (
+            "merge.openMergeEditor",
+            "Merge: Open Merge Editor",
+            "Merge",
+            None,
+        ),
         ("editor.fold", "Fold Region", "Editor", None),
         ("editor.unfold", "Unfold Region", "Editor", None),
         ("editor.foldAll", "Fold All", "Editor", None),
